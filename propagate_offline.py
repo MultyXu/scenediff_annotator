@@ -40,6 +40,7 @@ DEFAULT_SAM2_CHECKPOINT = os.path.join(SAM2_DIR, "checkpoints/sam2.1_hiera_large
 DEFAULT_MODEL_CONFIG = "configs/sam2.1/sam2.1_hiera_l.yaml"
 SUPPORTED_VIDEO_FORMATS = (".mp4", ".mov", ".avi", ".MP4", ".MOV", ".AVI")
 FRAME_QUALITY = 2  # FFmpeg quality parameter (1-31, lower is better)
+FIRST_ANNOTATION_BUFFER_FRAMES = 30  # Frames to track backward from an object's first click
 
 def mask_to_rle_pytorch(tensor: torch.Tensor):
     """
@@ -266,6 +267,87 @@ def save_video_segments(session_dir, video_idx, video_segments, frames_dir, fps=
     print(f"Video {video_idx} saved to {output_path}, size: {os.path.getsize(output_path)} bytes")
     return output_path
 
+def get_first_prompt_frames(saved_video_data):
+    """
+    Find the earliest clicked frame of each annotated SAM2 object.
+
+    Tracking always starts at frame 0, so an object first clicked later is
+    still tracked through the frames before it. Those masks are guesses based
+    on how the object looks at a later frame, and can land on similar-looking
+    objects, so callers discard them.
+
+    Args:
+        saved_video_data: The 'video1'/'video2' entry of inference_data.pkl
+
+    Returns:
+        Dictionary mapping SAM2 object ID to its first clicked frame index
+    """
+    return {
+        saved_video_data["obj_idx_to_id"][obj_idx]: min(point_inputs)
+        for obj_idx, point_inputs in saved_video_data["point_inputs_per_obj"].items()
+        if point_inputs
+    }
+
+
+def add_first_annotation_buffer(predictor, inference_state, video_segments, first_prompt_frames):
+    """
+    Extend each object's first annotation backward by a limited number of frames.
+
+    An object usually starts entering view slightly before the frame the
+    annotator picked, so this tracks backward from that first click to capture
+    it. Tracking stops for an object as soon as its mask disappears, so it
+    can't move on to a similar-looking object once the real one is out of view.
+
+    Must run after forward propagation, which provides the first-click masks.
+
+    Args:
+        predictor: SAM2 video predictor
+        inference_state: SAM2 inference state for the video
+        video_segments: Dictionary mapping frame index to {str(sam_obj_id): mask},
+            updated in place
+        first_prompt_frames: Dictionary mapping SAM2 object ID to first clicked frame
+    """
+    # Only the earliest annotation of each object gets a buffer. Skipping those
+    # without a mask on their first frame ignores negative-only annotations.
+    buffered_original_idxs = set()
+    sam_ids_by_start_frame = {}
+    for sam_obj_id, frame_idx in sorted(first_prompt_frames.items(), key=lambda item: item[1]):
+        original_obj_idx = (sam_obj_id - 1) % 100
+        if original_obj_idx in buffered_original_idxs:
+            continue
+        if str(sam_obj_id) not in video_segments.get(frame_idx, {}):
+            continue
+        buffered_original_idxs.add(original_obj_idx)
+        if frame_idx > 0:
+            sam_ids_by_start_frame.setdefault(frame_idx, set()).add(sam_obj_id)
+
+    for start_frame, sam_obj_ids in sam_ids_by_start_frame.items():
+        still_visible = set(sam_obj_ids)
+        outputs = predictor.propagate_in_video(
+            inference_state=inference_state,
+            start_frame_idx=start_frame,
+            max_frame_num_to_track=FIRST_ANNOTATION_BUFFER_FRAMES,
+            reverse=True
+        )
+
+        for out_frame_idx, out_obj_ids, out_mask_logits in outputs:
+            if out_frame_idx == start_frame:
+                continue
+
+            for j, out_obj_id in enumerate(out_obj_ids):
+                if out_obj_id not in still_visible:
+                    continue
+
+                mask = out_mask_logits[j] > 0.0
+                if mask.any():
+                    video_segments.setdefault(out_frame_idx, {})[str(out_obj_id)] = mask.cpu().numpy()
+                else:
+                    still_visible.discard(out_obj_id)
+
+            if not still_visible:
+                break
+
+
 def propagate_offline_segmentation(base_dir, upload_dir):
     """
     Process all pending segmentation sessions and propagate annotations.
@@ -329,6 +411,14 @@ def propagate_offline_segmentation(base_dir, upload_dir):
         vos_optimized=False,
     )
 
+    # SAM2 internally casts its memory features to bfloat16 (see
+    # sam2_video_predictor.py's `.to(torch.bfloat16)` calls), so inference
+    # must run under bfloat16 autocast or linear layers will see mismatched
+    # dtypes (float32 weights vs bfloat16 activations) and raise:
+    #   "mat1 and mat2 must have the same dtype, but got BFloat16 and Float"
+    if device == "cuda":
+        torch.autocast(device_type="cuda", dtype=torch.bfloat16).__enter__()
+
     # Process each session
     for scene_dir in all_session_dirs:
         print(f"\n{'='*60}")
@@ -386,6 +476,9 @@ def propagate_offline_segmentation(base_dir, upload_dir):
 
         video1_point_inputs_per_obj = video1_saved_dict["point_inputs_per_obj"]
         video2_point_inputs_per_obj = video2_saved_dict["point_inputs_per_obj"]
+
+        video1_first_prompt_frames = get_first_prompt_frames(video1_saved_dict)
+        video2_first_prompt_frames = get_first_prompt_frames(video2_saved_dict)
 
         # Add point annotations for video 1
         print(f"Adding {len(video1_point_inputs_per_obj)} objects to video 1...")
@@ -447,10 +540,17 @@ def propagate_offline_segmentation(base_dir, upload_dir):
                         video1_segments[out_frame_idx] = {}
                     
                     for j, out_obj_id in enumerate(out_obj_ids):
+                        if out_frame_idx < video1_first_prompt_frames[out_obj_id]:
+                            continue
+
                         # Only store masks with non-zero pixels
                         if (out_mask_logits[j] > 0.0).sum() > 0:
                             mask = (out_mask_logits[j] > 0.0).cpu().numpy()
                             video1_segments[out_frame_idx][str(out_obj_id)] = mask
+
+                add_first_annotation_buffer(
+                    predictor, video1_inference_state, video1_segments, video1_first_prompt_frames
+                )
         except Exception as e:
             print(f"Error during video 1 propagation: {e}")
             import traceback
@@ -488,10 +588,17 @@ def propagate_offline_segmentation(base_dir, upload_dir):
                         video2_segments[out_frame_idx] = {}
                     
                     for j, out_obj_id in enumerate(out_obj_ids):
+                        if out_frame_idx < video2_first_prompt_frames[out_obj_id]:
+                            continue
+
                         # Only store masks with non-zero pixels
                         if (out_mask_logits[j] > 0.0).sum() > 0:
                             mask = (out_mask_logits[j] > 0.0).cpu().numpy()
                             video2_segments[out_frame_idx][str(out_obj_id)] = mask
+
+                add_first_annotation_buffer(
+                    predictor, video2_inference_state, video2_segments, video2_first_prompt_frames
+                )
         except Exception as e:
             print(f"Error during video 2 propagation: {e}")
             import traceback
@@ -529,7 +636,15 @@ def propagate_offline_segmentation(base_dir, upload_dir):
         print(f"Saving propagated segments to {output_file}")
         with open(output_file, 'wb') as f:
             pickle.dump(save_dict, f)
-        
+
+        # Save a copy of the original source videos into the results folder,
+        # named original_video{idx}.<ext> to match the benchmark layout.
+        for idx, src_path in [(1, video_1_path), (2, video_2_path)]:
+            ext = os.path.splitext(src_path)[1]
+            dst_path = scene_dir / f"original_video{idx}{ext}"
+            print(f"Copying original video {idx} -> {dst_path}")
+            shutil.copy2(src_path, dst_path)
+
         # Create visualization videos with segmentation overlays
         print("Creating visualization videos...")
         save_video_segments(scene_dir, 1, video1_segments, video1_frames_dir)

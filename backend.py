@@ -118,6 +118,15 @@ def initialize_model():
         device=device,
         vos_optimized=False,
     )
+
+    # SAM2 internally casts its memory features to bfloat16 (see
+    # sam2_video_predictor.py's `.to(torch.bfloat16)` calls), so inference
+    # must run under bfloat16 autocast or linear layers will see mismatched
+    # dtypes (float32 weights vs bfloat16 activations) and raise:
+    #   "mat1 and mat2 must have the same dtype, but got BFloat16 and Float"
+    if device.type == "cuda":
+        torch.autocast(device_type="cuda", dtype=torch.bfloat16).__enter__()
+
     print("SAM2 model loaded successfully")
 
 
@@ -365,43 +374,63 @@ def start_offline_propagation():
             torch.cuda.empty_cache()
             print("GPU memory cleaned before starting offline propagation")
         
-        # Start the propagation process without capturing output
-        # Redirect stdout and stderr to /dev/null
-        with open(os.devnull, 'w') as devnull:
-            propagation_process = subprocess.Popen(
-                ["python", "propagate_offline.py"],
-                stdout=devnull,
-                stderr=devnull
-            )
-        
+        # Start the propagation process, capturing output to a log file
+        # instead of /dev/null so failures (crashes, tracebacks) are not
+        # silently discarded.
+        os.makedirs(app.config['RESULTS_FOLDER'], exist_ok=True)
+        log_timestamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+        propagation_log_path = os.path.join(
+            app.config['RESULTS_FOLDER'], f"propagation_{log_timestamp}.log"
+        )
+        log_file = open(propagation_log_path, 'w')
+        propagation_process = subprocess.Popen(
+            ["python", "propagate_offline.py"],
+            stdout=log_file,
+            stderr=subprocess.STDOUT
+        )
+
         # Update status
         propagation_status = {
             "running": True,
             "current_object": "Running...",
             "progress": 0,
-            "start_time": time.time()
+            "start_time": time.time(),
+            "log_path": propagation_log_path
         }
-        
+
         # Start a thread to periodically check process status
         def monitor_process():
             global propagation_status
-            
+
             while propagation_process.poll() is None:
                 # Process is still running
                 # Update elapsed time as a form of progress
                 elapsed = time.time() - propagation_status["start_time"]
                 propagation_status["progress"] = min(99, elapsed / 60 * 10)  # Rough estimate: 10% per minute, max 99%
-                
+
                 # Sleep before checking again
                 time.sleep(5)
-            
-            # Process has ended
-            propagation_status = {
-                "running": False,
-                "current_object": None,
-                "progress": 0
-            }
-            print("Offline propagation process has ended")
+
+            # Process has ended - report failure if it exited with an error
+            returncode = propagation_process.returncode
+            log_file.close()
+            if returncode != 0:
+                error_msg = f"Propagation process exited with code {returncode}. See {propagation_log_path} for details."
+                print(f"Offline propagation FAILED: {error_msg}")
+                propagation_status = {
+                    "running": False,
+                    "current_object": None,
+                    "progress": 0,
+                    "error": error_msg,
+                    "log_path": propagation_log_path
+                }
+            else:
+                propagation_status = {
+                    "running": False,
+                    "current_object": None,
+                    "progress": 0
+                }
+                print("Offline propagation process has ended")
         
         # Start monitoring thread
         threading.Thread(target=monitor_process, daemon=True).start()
@@ -661,26 +690,31 @@ def process_clicks():
     frame_idx = int(data.get('frame_idx', 0))
     obj_idx = int(data.get('obj_idx', 0))
     original_obj_idx = int(data.get('original_obj_idx', 0))
+    view_idx = int(data.get('view_idx', 0))
     points = np.array(data.get('points'), dtype=np.float32)
     labels = np.array(data.get('labels'), dtype=np.int32)
-    
+
     if session_id not in sessions:
         return jsonify({'error': 'Invalid session ID'}), 400
-    
+
     session = sessions[session_id]
-    
+
     if len(points) == 0:
         return jsonify({'error': 'No points provided'}), 400
-    
+
     # Get video-specific inference state
     inference_state = session[f'video{video_idx}_inference_state']
-    
-    # Get the correct SAM object ID
+
+    # Get the correct SAM object ID. video_objects is keyed by "{obj_idx}_{view_idx}"
+    # (see /set_object_frame), so look it up with that composite key rather than
+    # obj_idx alone - otherwise the view offset is silently dropped and every
+    # view of an object collapses onto the same SAM2 object id.
     video_objects = session[f'video{video_idx}_objects']
-    sam_obj_id = original_obj_idx + 1  # Default
-    
-    if obj_idx in video_objects and 'sam_obj_id' in video_objects[obj_idx]:
-        sam_obj_id = video_objects[obj_idx]['sam_obj_id']
+    obj_view_key = f"{obj_idx}_{view_idx}"
+    sam_obj_id = (original_obj_idx + 1) + (view_idx * 100)  # Default, matches /set_object_frame
+
+    if obj_view_key in video_objects and 'sam_obj_id' in video_objects[obj_view_key]:
+        sam_obj_id = video_objects[obj_view_key]['sam_obj_id']
     
     # Process points with SAM2
     _, out_obj_ids, out_mask_logits = predictor.add_new_points_or_box(
@@ -726,17 +760,153 @@ def complete_object():
     
     session = sessions[session_id]
     session[f'video{video_idx}_completed_objects'].add(obj_idx)
-    
+
     return jsonify({'success': True})
+
+
+@app.route('/remove_object_view', methods=['POST'])
+def remove_object_view():
+    """
+    Remove a single annotated frame (view) of an object from a video.
+
+    Clears that view's point prompts from SAM2's inference state and drops
+    the corresponding entry from the session's per-video object tracking,
+    without disturbing any other object/view's prompts.
+    """
+    data = request.json
+    session_id = data.get('session_id')
+    video_idx = int(data.get('video_idx', 1))
+    original_obj_idx = int(data.get('original_obj_idx', 0))
+    view_idx = int(data.get('view_idx', 0))
+
+    if session_id not in sessions:
+        return jsonify({'error': 'Invalid session ID'}), 400
+
+    session = sessions[session_id]
+    inference_state = session[f'video{video_idx}_inference_state']
+
+    sam_obj_id = (original_obj_idx + 1) + (view_idx * 100)
+
+    try:
+        predictor.remove_object(inference_state, sam_obj_id, strict=False)
+    except Exception as e:
+        print(f"Error removing object view (session={session_id}, video={video_idx}, "
+              f"original_obj_idx={original_obj_idx}, view_idx={view_idx}): {e}")
+        return jsonify({'error': f'Error removing object view: {str(e)}'}), 500
+
+    # Drop the matching video_objects entry (key format: "{obj_idx}_{view_idx}")
+    video_objects = session[f'video{video_idx}_objects']
+    keys_to_remove = [
+        key for key, obj_data in video_objects.items()
+        if obj_data.get('original_obj_idx') == original_obj_idx
+        and obj_data.get('view_idx') == view_idx
+    ]
+    for key in keys_to_remove:
+        del video_objects[key]
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return jsonify({'success': True})
+
+
+@app.route('/remove_object', methods=['POST'])
+def remove_object():
+    """
+    Remove an object entirely (all of its views, across both videos).
+
+    Used when the user deletes an object row in Step 2 mid-annotation.
+    Frees up the object's original_obj_idx for reuse by future objects.
+    """
+    data = request.json
+    session_id = data.get('session_id')
+    original_obj_idx = int(data.get('original_obj_idx', 0))
+
+    if session_id not in sessions:
+        return jsonify({'error': 'Invalid session ID'}), 400
+
+    session = sessions[session_id]
+
+    for video_idx in (1, 2):
+        inference_state = session.get(f'video{video_idx}_inference_state')
+        video_objects = session.get(f'video{video_idx}_objects', {})
+
+        matching_entries = [
+            (key, obj_data) for key, obj_data in video_objects.items()
+            if obj_data.get('original_obj_idx') == original_obj_idx
+        ]
+
+        for key, obj_data in matching_entries:
+            sam_obj_id = obj_data.get('sam_obj_id')
+            if sam_obj_id is not None and inference_state is not None:
+                try:
+                    predictor.remove_object(inference_state, sam_obj_id, strict=False)
+                except Exception as e:
+                    print(f"Error removing object (session={session_id}, video={video_idx}, "
+                          f"original_obj_idx={original_obj_idx}, sam_obj_id={sam_obj_id}): {e}")
+            del video_objects[key]
+
+    # Drop the object from the stored config list, if present
+    if 'object_configs' in session:
+        session['object_configs'] = [
+            cfg for cfg in session['object_configs']
+            if cfg.get('original_obj_idx') != original_obj_idx
+        ]
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return jsonify({'success': True})
+
+
+def replace_object_prompts(saved_video_data, inference_state):
+    """
+    Replace saved point prompts with those from a reannotation session.
+
+    Every view of an object that received new clicks in this video is dropped
+    and replaced by the new views, however many there are. Objects with no new
+    clicks are left untouched. Saving repeatedly gives the same result.
+
+    Args:
+        saved_video_data: The 'video1'/'video2' entry of inference_data.pkl,
+            updated in place
+        inference_state: SAM2 inference state from the reannotation session
+
+    Returns:
+        Set of original_obj_idx values whose prompts were replaced
+    """
+    # sam_obj_id - 1 = original_obj_idx + view_idx*100, so mod 100 recovers
+    # the original_obj_idx regardless of view.
+    def original_obj_idx_of(sam_obj_id):
+        return (sam_obj_id - 1) % 100
+
+    new_prompts_by_sam_id = {
+        inference_state['obj_idx_to_id'][obj_idx]: point_inputs
+        for obj_idx, point_inputs in inference_state['point_inputs_per_obj'].items()
+        if point_inputs
+    }
+    replaced_obj_idxs = {original_obj_idx_of(sam_id) for sam_id in new_prompts_by_sam_id}
+
+    prompts_by_sam_id = {
+        saved_video_data['obj_idx_to_id'][obj_idx]: point_inputs
+        for obj_idx, point_inputs in saved_video_data['point_inputs_per_obj'].items()
+        if original_obj_idx_of(saved_video_data['obj_idx_to_id'][obj_idx]) not in replaced_obj_idxs
+    }
+    prompts_by_sam_id.update(new_prompts_by_sam_id)
+
+    saved_video_data['obj_idx_to_id'] = dict(enumerate(prompts_by_sam_id))
+    saved_video_data['point_inputs_per_obj'] = dict(enumerate(prompts_by_sam_id.values()))
+
+    return replaced_obj_idxs
 
 
 @app.route('/finish_annotation', methods=['POST'])
 def finish_annotation():
     """
     Finish the annotation process and save inference data.
-    
+
     For new annotations: Saves inference data for offline propagation
-    For reannotations: Updates existing inference data with new annotations
+    For reannotations: Replaces the saved prompts of each reannotated object
     """
     data = request.json
     session_id = data.get('session_id')
@@ -752,35 +922,41 @@ def finish_annotation():
     os.makedirs(output_dir, exist_ok=True)
 
     objects_data = []
-    
+
     for i, obj_config in enumerate(session['object_configs']):
         obj_name = obj_config['name']
         obj_number = obj_config['number']
-        
+
+        # Use the stable, client-assigned original_obj_idx if present so that
+        # objects added/removed/reordered mid-annotation (via /remove_object,
+        # /remove_object_view) still match their SAM2 prompts correctly.
+        # Fall back to the loop position for older clients that don't send it.
+        original_obj_idx = obj_config.get('original_obj_idx', i)
+
         # Find this object in video 1
         video1_obj_idx = -1
         video1_frame_idx = -1
         video1_status = None
-        
+
         for idx, obj_data in session['video1_objects'].items():
-            if obj_data['original_obj_idx'] == i:
+            if obj_data['original_obj_idx'] == original_obj_idx:
                 video1_obj_idx = idx
                 video1_frame_idx = obj_data['frame_idx']
                 video1_status = obj_data['status']
                 break
-        
+
         # Find this object in video 2
         video2_obj_idx = -1
         video2_frame_idx = -1
         video2_status = None
-        
+
         for idx, obj_data in session['video2_objects'].items():
-            if obj_data['original_obj_idx'] == i:
+            if obj_data['original_obj_idx'] == original_obj_idx:
                 video2_obj_idx = idx
                 video2_frame_idx = obj_data['frame_idx']
                 video2_status = obj_data['status']
                 break
-        
+
         deformability = obj_config.get('deformability', None)
 
         # Add to objects data
@@ -792,7 +968,7 @@ def finish_annotation():
             'video1_status': video1_status,
             'video2_frame_idx': video2_frame_idx,
             'video2_status': video2_status,
-            'original_obj_idx': i,
+            'original_obj_idx': original_obj_idx,
             'deformability': deformability,
         })
 
@@ -808,83 +984,34 @@ def finish_annotation():
             with open(inference_data_path, 'rb') as f:
                 existing_inference_data = pickle.load(f)
             
-            # Update the point inputs for reannotated objects
-            # Video 1
-            existing_objects_data = existing_inference_data['objects']
-            current_objects_data = objects_data
-            existing_video1_idx_to_id = existing_inference_data['video1']['obj_idx_to_id']
-            existing_video1_point_inputs_per_obj = existing_inference_data['video1']['point_inputs_per_obj']
-            current_video1_point_inputs_per_obj = session['video1_inference_state']['point_inputs_per_obj']
-            current_video1_idx_to_id = session['video1_inference_state']['obj_idx_to_id']
-            if 'video1' in existing_inference_data and 'point_inputs_per_obj' in existing_inference_data['video1']:
-                for obj_idx, point_inputs in current_video1_point_inputs_per_obj.items():
-                    current_obj_id_int = current_video1_idx_to_id[obj_idx] - 1
-                    current_obj_name = current_objects_data[current_obj_id_int]['label']
+            # Look up objects by their stable original_obj_idx rather than by
+            # list position - positions no longer line up with SAM object ids
+            # once objects can be added/removed mid-annotation (see /remove_object).
+            current_objects_by_idx = {o['original_obj_idx']: o for o in objects_data}
+            existing_objects_by_idx = {o['original_obj_idx']: o for o in existing_inference_data['objects']}
 
-                    # For reannotated objects, concatenate the point inputs with existing ones
-                    for existing_obj_idx, existing_point_inputs in existing_video1_point_inputs_per_obj.items():
-                        # Get existing point inputs
-                        existing_obj_id_int = existing_video1_idx_to_id[existing_obj_idx] - 1
-                        existing_obj_name = existing_objects_data[existing_obj_id_int]['label']
+            for video_key in ('video1', 'video2'):
+                replaced_obj_idxs = replace_object_prompts(
+                    existing_inference_data[video_key],
+                    session[f'{video_key}_inference_state']
+                )
 
-                        if current_obj_name == existing_obj_name:
-                            # Concatenate or merge frame by frame
-                            for frame_idx, inputs in point_inputs.items():
-                                # Convert to int if it's a string key
-                                frame_idx_int = int(frame_idx) if isinstance(frame_idx, str) else frame_idx
-                                
-                                if frame_idx_int in existing_point_inputs:
-                                    # Merge inputs for the same frame
-                                    # This is a simplistic approach - in reality you may want 
-                                    # more sophisticated merging logic
-                                    print(f"Merging point inputs for object {obj_idx} frame {frame_idx}")
-                                    existing_point_inputs[frame_idx_int]['point_coords'] = torch.cat([existing_point_inputs[frame_idx_int]['point_coords'], inputs['point_coords']], dim=-2)
-                                    existing_point_inputs[frame_idx_int]['point_labels'] = torch.cat([existing_point_inputs[frame_idx_int]['point_labels'], inputs['point_labels']], dim=-1)
-                                else:
-                                    # Add or update frame inputs
-                                    existing_point_inputs[frame_idx_int] = inputs
-                        
-                            # Update the entry in the existing data
-                            existing_inference_data['video1']['point_inputs_per_obj'][existing_obj_idx] = existing_point_inputs
-                            break # Only one object per object name
-            
-            # Video 2
-            if 'video2' in existing_inference_data and 'point_inputs_per_obj' in existing_inference_data['video2']:
-                existing_video2_idx_to_id = existing_inference_data['video2']['obj_idx_to_id']
-                existing_video2_point_inputs_per_obj = existing_inference_data['video2']['point_inputs_per_obj']
-                current_video2_point_inputs_per_obj = session['video2_inference_state']['point_inputs_per_obj']
-                current_video2_idx_to_id = session['video2_inference_state']['obj_idx_to_id']
-                for obj_idx, point_inputs in current_video2_point_inputs_per_obj.items():
-                    current_obj_id_int = current_video2_idx_to_id[obj_idx] - 1
-                    current_obj_name = current_objects_data[current_obj_id_int]['label']
+                for original_obj_idx in replaced_obj_idxs:
+                    current_object = current_objects_by_idx[original_obj_idx]
+                    existing_object = existing_objects_by_idx.get(original_obj_idx)
 
-                    # For reannotated objects, concatenate the point inputs with existing ones
-                    for existing_obj_idx, existing_point_inputs in existing_video2_point_inputs_per_obj.items():
-                        # Get existing point inputs
-                        existing_obj_id_int = existing_video2_idx_to_id[existing_obj_idx] - 1
-                        existing_obj_name = existing_objects_data[existing_obj_id_int]['label']
-                        
-                        if current_obj_name == existing_obj_name:
-                            # Concatenate or merge frame by frame
-                            for frame_idx, inputs in point_inputs.items():
-                                # Convert to int if it's a string key
-                                frame_idx_int = int(frame_idx) if isinstance(frame_idx, str) else frame_idx
-                                
-                                if frame_idx_int in existing_point_inputs:
-                                    # Merge inputs for the same frame
-                                    # This is a simplistic approach - in reality you may want 
-                                    # more sophisticated merging logic
-                                    print(f"Merging point inputs for object {obj_idx} frame {frame_idx}")
-                                    existing_point_inputs[frame_idx_int]['point_coords'] = torch.cat([existing_point_inputs[frame_idx_int]['point_coords'], inputs['point_coords']], dim=-2)
-                                    existing_point_inputs[frame_idx_int]['point_labels'] = torch.cat([existing_point_inputs[frame_idx_int]['point_labels'], inputs['point_labels']], dim=-1)
-                                else:
-                                    # Add or update frame inputs
-                                    existing_point_inputs[frame_idx_int] = inputs
+                    if existing_object is None:
+                        # Brand-new object (e.g. added via "Add New Object" in
+                        # the review UI). Registering it here means an object
+                        # present in both videos is only appended once.
+                        existing_inference_data['objects'].append(current_object)
+                        existing_objects_by_idx[original_obj_idx] = current_object
+                    else:
+                        existing_object[f'{video_key}_frame_idx'] = current_object[f'{video_key}_frame_idx']
+                        existing_object[f'{video_key}_status'] = current_object[f'{video_key}_status']
 
-                            # Update the entry in the existing data
-                            existing_inference_data['video2']['point_inputs_per_obj'][existing_obj_idx] = existing_point_inputs
+                print(f"Replaced prompts in {video_key} for objects: {sorted(replaced_obj_idxs)}")
 
-                            break # Only one object per object name
             # Save updated inference data
             with open(inference_data_path, 'wb') as f:
                 pickle.dump(existing_inference_data, f)
@@ -1150,36 +1277,48 @@ def get_objects_data():
     
     session = sessions[session_id]
     objects_data = []
-    
+
     for i, obj_config in enumerate(session['object_configs']):
         obj_name = obj_config['name']
         obj_number = obj_config['number']
-        
-        # Find this object in video 1
-        video1_obj_idx = -1
-        video1_frame_idx = -1
-        video1_status = None
-        
-        for idx, obj_data in session['video1_objects'].items():
-            if obj_data['original_obj_idx'] == i:
-                video1_obj_idx = idx
-                video1_frame_idx = obj_data['frame_idx']
-                video1_status = obj_data['status']
-                break
-        
-        # Find this object in video 2
-        video2_obj_idx = -1
-        video2_frame_idx = -1
-        video2_status = None
-        
-        for idx, obj_data in session['video2_objects'].items():
-            if obj_data['original_obj_idx'] == i:
-                video2_obj_idx = idx
-                video2_frame_idx = obj_data['frame_idx']
-                video2_status = obj_data['status']
-                break
-        
-        # Add to objects data
+
+        # Use the stable, client-assigned original_obj_idx if present so this
+        # matches objects correctly even after add/remove reindexing (see
+        # /remove_object, /remove_object_view). Fall back to loop position
+        # for older clients that don't send it.
+        original_obj_idx = obj_config.get('original_obj_idx', i)
+
+        # Find this object in video 1 - collect ALL its annotated views (not
+        # just the first match) from video1_objects, which is the actual
+        # source of truth for what's been annotated (object_configs on the
+        # server is only as fresh as the last /set_object_config call).
+        video1_views = sorted(
+            (
+                {'view_idx': obj_data['view_idx'], 'frame_idx': obj_data['frame_idx']}
+                for obj_data in session['video1_objects'].values()
+                if obj_data['original_obj_idx'] == original_obj_idx
+            ),
+            key=lambda v: v['view_idx']
+        )
+        video1_frame_idx = video1_views[0]['frame_idx'] if video1_views else -1
+        video1_status = 'video1' if video1_views else None
+
+        # Find this object in video 2 - same approach.
+        video2_views = sorted(
+            (
+                {'view_idx': obj_data['view_idx'], 'frame_idx': obj_data['frame_idx']}
+                for obj_data in session['video2_objects'].values()
+                if obj_data['original_obj_idx'] == original_obj_idx
+            ),
+            key=lambda v: v['view_idx']
+        )
+        video2_frame_idx = video2_views[0]['frame_idx'] if video2_views else -1
+        video2_status = 'video2' if video2_views else None
+
+        # Add to objects data. Note: views_in_video*/current_view_video* are
+        # legacy fields kept only for backward compatibility with older
+        # clients; the current frontend tracks frames as a list
+        # (viewsVideo1/viewsVideo2) rather than a fixed view count.
         objects_data.append({
             'label': obj_name,
             'number': obj_number,
@@ -1189,14 +1328,17 @@ def get_objects_data():
             'video1_status': video1_status,
             'video2_frame_idx': video2_frame_idx,
             'video2_status': video2_status,
-            'original_obj_idx': i,
-            'original_index': i,  # Added for compatibility with some client code
+            'original_obj_idx': original_obj_idx,
+            'original_index': original_obj_idx,  # Added for compatibility with some client code
+            'deformability': obj_config.get('deformability'),
+            'views_video1': video1_views,
+            'views_video2': video2_views,
             'views_in_video1': obj_config.get('viewsInVideo1', 1),
             'views_in_video2': obj_config.get('viewsInVideo2', 1),
             'current_view_video1': obj_config.get('currentViewVideo1', 0),
             'current_view_video2': obj_config.get('currentViewVideo2', 0),
-            'completed_views_video1': obj_config.get('completedViewsVideo1', set()),
-            'completed_views_video2': obj_config.get('completedViewsVideo2', set())
+            'completed_views_video1': list(obj_config.get('completedViewsVideo1', [])),
+            'completed_views_video2': list(obj_config.get('completedViewsVideo2', []))
         })
     
     # Include video frame counts and fps for reannotation mode
@@ -1512,7 +1654,20 @@ def get_session_data(session_id):
                 reviewer_data = json.load(f)
         except Exception as e:
             print(f"Error loading review metadata: {e}")
-    
+
+    # Same needsReannotation/finish_reannotation derivation as get_sessions()
+    # (the session list), so the single-session page's status badge doesn't
+    # show a different (stale-looking) state than the dashboard.
+    needs_reannotation = False
+    finish_reannotation = False
+    if 'objectReviews' in reviewer_data:
+        for obj_review in reviewer_data['objectReviews']:
+            if obj_review.get('needsReannotation', False):
+                needs_reannotation = True
+                break
+    if reviewer_data.get('status') == 'finish_reannotation':
+        finish_reannotation = True
+
     # Combine all data
     session_data = {
         'id': session_id,
@@ -1526,9 +1681,11 @@ def get_session_data(session_id):
         'pkl_path': f'/results/{session_id}/segments.pkl',
         'scene_type': scene_type,
         'objects': objects_data,
-        'review': reviewer_data
+        'review': reviewer_data,
+        'needsReannotation': needs_reannotation,
+        'finish_reannotation': finish_reannotation
     }
-    
+
     return jsonify(session_data)
 
 @app.route('/debug_session/<session_id>')
@@ -1604,6 +1761,118 @@ def debug_session(session_id):
     return jsonify(results)
 
 
+def prune_objects_from_session(folder_path, original_obj_idxs, session_id=None):
+    """
+    Permanently drop object(s) from a completed session's saved data, keyed by
+    their stable `original_obj_idx`. Used when a reviewer marks an object for
+    deletion (mislabeled by the annotator) rather than reannotation.
+
+    Prunes both on-disk pickles so the review table reflects the deletion
+    immediately:
+      - inference_data.pkl: removes the object's obj_idx_to_id /
+        point_inputs_per_obj entries in each video, and its `objects` entry.
+        This is the file the offline job (propagate_offline.py) re-reads, so
+        the object stays gone after re-propagation regenerates segments.pkl
+        and the overlay videos.
+      - segments.pkl: removes the object's mask entries from video1_objects /
+        video2_objects, and its `objects` entry. Kept in sync so the review
+        table is correct even before the offline job re-runs.
+
+    Also cleans up in-memory `sessions[session_id]` state if a reannotation
+    session for this id happens to be loaded (mirrors /remove_object).
+
+    Recall: sam_obj_id = (original_obj_idx + 1) + view_idx*100, so
+    (sam_obj_id - 1) % 100 == original_obj_idx regardless of view.
+    """
+    if not original_obj_idxs:
+        return
+
+    idx_set = set(original_obj_idxs)
+
+    # --- inference_data.pkl ---
+    inference_data_path = os.path.join(folder_path, 'inference_data.pkl')
+    if os.path.exists(inference_data_path):
+        with open(inference_data_path, 'rb') as f:
+            inference_data = pickle.load(f)
+
+        for video_key in ('video1', 'video2'):
+            video_data = inference_data.get(video_key)
+            if not video_data:
+                continue
+            idx_to_id = video_data.get('obj_idx_to_id', {})
+            point_inputs = video_data.get('point_inputs_per_obj', {})
+            stale_internal_idxs = [
+                internal_idx for internal_idx, sam_id in idx_to_id.items()
+                if (sam_id - 1) % 100 in idx_set
+            ]
+            for internal_idx in stale_internal_idxs:
+                idx_to_id.pop(internal_idx, None)
+                point_inputs.pop(internal_idx, None)
+
+        inference_data['objects'] = [
+            o for o in inference_data.get('objects', [])
+            if o.get('original_obj_idx') not in idx_set
+        ]
+
+        with open(inference_data_path, 'wb') as f:
+            pickle.dump(inference_data, f)
+
+    # --- segments.pkl ---
+    segments_path = os.path.join(folder_path, 'segments.pkl')
+    if os.path.exists(segments_path):
+        with open(segments_path, 'rb') as f:
+            segments_data = pickle.load(f)
+
+        for video_key in ('video1_objects', 'video2_objects'):
+            video_objects = segments_data.get(video_key)
+            if not video_objects:
+                continue
+            stale_keys = [
+                obj_id for obj_id in video_objects.keys()
+                if int(obj_id) % 100 in idx_set
+            ]
+            for obj_id in stale_keys:
+                del video_objects[obj_id]
+
+        segments_data['objects'] = [
+            o for o in segments_data.get('objects', [])
+            if o.get('original_obj_idx') not in idx_set
+        ]
+
+        with open(segments_path, 'wb') as f:
+            pickle.dump(segments_data, f)
+
+    # --- live in-memory session (only relevant mid-reannotation) ---
+    if session_id is not None and session_id in sessions:
+        session = sessions[session_id]
+        for video_idx in (1, 2):
+            inference_state = session.get(f'video{video_idx}_inference_state')
+            video_objects = session.get(f'video{video_idx}_objects', {})
+
+            matching_entries = [
+                (key, obj_data) for key, obj_data in video_objects.items()
+                if obj_data.get('original_obj_idx') in idx_set
+            ]
+            for key, obj_data in matching_entries:
+                sam_obj_id = obj_data.get('sam_obj_id')
+                if sam_obj_id is not None and inference_state is not None:
+                    try:
+                        predictor.remove_object(inference_state, sam_obj_id, strict=False)
+                    except Exception as e:
+                        print(f"Error removing object (session={session_id}, video={video_idx}, "
+                              f"sam_obj_id={sam_obj_id}): {e}")
+                del video_objects[key]
+
+        if 'object_configs' in session:
+            session['object_configs'] = [
+                cfg for cfg in session['object_configs']
+                if cfg.get('original_obj_idx') not in idx_set
+            ]
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 @app.route('/api/reviews', methods=['POST'])
 def submit_review():
     """
@@ -1645,8 +1914,23 @@ def submit_review():
     try:
         with open(meta_path, 'w') as f:
             json.dump(data, f, indent=2)
-        
+
         print(f"Review metadata saved to {meta_path}")
+
+        # Prune any objects the reviewer marked for deletion (mislabeled by
+        # the annotator). This is independent of reannotation - a deleted
+        # object is dropped from the saved data right away; the offline job
+        # (triggered by needsReannotation, which the frontend also sets for
+        # deleted rows) then regenerates segments.pkl/the overlay videos
+        # without it.
+        deleted_original_obj_idxs = [
+            review['originalObjIdx'] for review in data.get('objectReviews', [])
+            if review.get('delete') and review.get('originalObjIdx') is not None
+        ]
+        if deleted_original_obj_idxs:
+            prune_objects_from_session(folder_path, deleted_original_obj_idxs, session_id)
+            print(f"Pruned objects {deleted_original_obj_idxs} from session {session_id}")
+
         return jsonify({'success': True})
     except Exception as e:
         print(f"Error saving review: {e}")
@@ -1955,12 +2239,11 @@ def start_reannotation():
                 'inVideo1': obj['inVideo1'],
                 'inVideo2': obj['inVideo2'],
                 'originalIndex': obj['originalIndex'],
-                'viewsInVideo1': obj['viewsInVideo1'],
-                'viewsInVideo2': obj['viewsInVideo2'],
-                'currentViewVideo1': obj['currentViewVideo1'],
-                'currentViewVideo2': obj['currentViewVideo2'],
-                'completedViewsVideo1': obj['completedViewsVideo1'],
-                'completedViewsVideo2': obj['completedViewsVideo2']
+                # Also store under 'original_obj_idx' - this is the key
+                # get_objects_data() actually reads (falling back to loop
+                # position otherwise, which mis-assigns ids once a new
+                # object is present alongside existing ones).
+                'original_obj_idx': obj['originalIndex']
             })
         # Store object configs
         sessions[session_id]['object_configs'] = object_configs

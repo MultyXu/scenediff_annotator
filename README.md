@@ -1,4 +1,29 @@
-# SceneDiff Annotator
+# SceneDiff Annotator (Argos fork)
+
+This fork of the [SceneDiff annotator](https://github.com/yuqunw/scenediff_annotator) was used to
+annotate **Argos-CD-real**, the real-world part of the Argos-CD benchmark from **Argos: Adapt Rich
+Geometric Priors for Generalizable Online Scene-Change-Detection**
+([project page](https://www.multyxu.com/argos/), [arXiv:2610.10181](https://arxiv.org/abs/2610.10181),
+[code](https://github.com/MIT-SPARK/Argos), [dataset](https://huggingface.co/datasets/MultyXu/Argos-CD)).
+Changes from the original:
+
+- **Several views per object.** An object can be annotated in more than one part of a video; each
+  view is a separate SAM2 track with id `original_obj_idx + 1 + 100 * view_idx`, so the views of an
+  object appear in `segments.pkl` under different ids. Objects and views can be added or removed
+  during annotation.
+- **Re-annotation** from the review page replaces the prompts of the objects you click again and
+  keeps the others.
+- **Masks start at an object's first click**, extended up to 30 frames backward while the object
+  stays visible, instead of being propagated from the first frame of the video.
+- The offline propagation job writes its output to a log file, and SAM2 runs under bfloat16
+  autocast on CUDA.
+
+To turn the sessions into the per-frame masks Argos reads, merging the views of each object, use
+`scripts/process_scenediff_data.py --merge_views` from the Argos repository.
+
+The original README follows.
+
+---
 
 A video annotation tool for logging down changes between paired video sequences. 
 
@@ -29,7 +54,7 @@ https://github.com/user-attachments/assets/1779894f-f843-4e9b-a651-3fcb0ae43166
 
 1. **Clone the repository** (including SAM2 submodule):
    ```bash
-   git clone --recursive https://github.com/yuqunw/scenediff_annotator
+   git clone --recursive https://github.com/MultyXu/scenediff_annotator
    cd scenediff_annotator
    ```
 
@@ -42,9 +67,9 @@ https://github.com/user-attachments/assets/1779894f-f843-4e9b-a651-3fcb0ae43166
    cd sam2 && pip install -e .
    ```
 
-3. **Download SAM2 checkpoints**:
+3. **Download SAM2 checkpoints** (the app uses `sam2.1_hiera_large.pt`):
    ```bash
-   bash download_ckpts.sh
+   cd checkpoints && bash download_ckpts.sh
    cd ../..
    ```
 
@@ -60,7 +85,8 @@ For detailed SAM2 installation instructions, refer to the [official SAM2 reposit
    ```
 
 2. **Open the web interface**:
-   Navigate to `http://localhost:5000` in your web browser.
+   Navigate to `http://localhost:5001` in your web browser. The server listens on all interfaces
+   (`0.0.0.0`), so it is also reachable from other machines on your network.
 
 ### Annotation Workflow
 

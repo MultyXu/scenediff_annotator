@@ -284,18 +284,30 @@
                 <label for="objectNum" class="form-label">Number of Objects:</label>
                 <input type="number" class="form-control" id="objectNum" min="1" max="10" value="1">
                 <button id="generateObjectRows" class="btn btn-secondary mt-2">Generate Object Rows</button>
+                <button id="addObjectRowBtn" class="btn btn-outline-primary mt-2">+ Add Object</button>
             </div>
-            
+
             <div id="objectConfigContainer" class="mb-3">
                 <!-- Object configuration rows will be added here -->
             </div>
-            
+
             <div class="d-grid gap-2">
                 <button id="confirmObjectConfig" class="btn btn-primary">Continue</button>
                 <button id="backToStep1" class="btn btn-secondary">Back</button>
             </div>
         </div>
-        
+
+        <!-- Persistent Save/Exit toolbar - shown throughout Steps 3 and 4 -->
+        <div id="annotationToolbar" class="mb-3" style="display: none; align-items: center; gap: 10px;">
+            <div id="videoSwitcher" class="btn-group" role="group">
+                <button id="switchVideo1Btn" type="button" class="btn btn-outline-secondary btn-sm">Video 1</button>
+                <button id="switchVideo2Btn" type="button" class="btn btn-outline-secondary btn-sm">Video 2</button>
+            </div>
+            <button id="saveAnnotationBtn" class="btn btn-outline-primary">Save Annotation</button>
+            <button id="exitAnnotationBtn" class="btn btn-danger">Exit</button>
+            <span id="annotationToolbarStatus" class="text-muted small"></span>
+        </div>
+
         <!-- Step 3: Object Details -->
         <div id="step3" class="section step-container">
             <h2>Step 3: Set Object Frame</h2>
@@ -306,13 +318,14 @@
                 Currently working on: <span id="currentVideoLabel">Video 1</span>
             </div>
             <div class="instructions">
-                <p>For each object, select the frame where it appears.</p>
+                <p>For each object, select the frame where it appears. You can annotate as many frames as you need.</p>
             </div>
             <div id="objectDetailsContainer">
             <div class="mb-3">
                 <label id="currentObjectNameLabel" class="form-label">Object: <span id="currentObjectName">-</span></label>
-                <div class="view-info">View: <span id="currentViewIndex">1</span>/<span id="totalViews">1</span></div>
+                <div class="view-info">Frame <span id="currentViewIndex">1</span> (<span id="totalViews">0</span> annotated so far)</div>
             </div>
+            <div id="annotatedFramesList" class="mb-3"></div>
             <div class="mb-3">
                     <label for="frameSlider" class="form-label">Select Frame:</label>
                     <input type="range" class="form-range" id="frameSlider" min="0" value="0">
@@ -326,11 +339,11 @@
             </div>
                 <div class="d-grid gap-2 mt-3">
                 <button id="goToAnnotation" class="btn btn-primary">Proceed to Annotation</button>
-                <button id="backToStep2" class="btn btn-secondary">Back</button>
+                <button id="backToStep2" class="btn btn-secondary">Back (Edit Objects)</button>
                 </div>
             </div>
         </div>
-        
+
         <!-- Step 4: Annotation -->
         <div id="step4" class="section step-container">
             <h2>Step 4: Annotate Object</h2>
@@ -342,13 +355,13 @@
                 <ul>
                     <li><strong>Left click</strong>: Add positive point (green)</li>
                     <li><strong>Right click</strong>: Add negative point (red)</li>
-                    <li>Click "Done with Object" when satisfied with the mask</li>
+                    <li>Click "+ Add Another Frame" if this object needs more annotated frames, or "Done with this Object" when finished</li>
                 </ul>
             </div>
 
             <div id="annotationInfo" class="alert alert-info">
                 Annotating: <span id="currentObjectLabel">object_1</span>
-                <div class="view-info">View: <span id="annotationViewIndex">1</span>/<span id="annotationTotalViews">1</span></div>
+                <div class="view-info">Frame <span id="annotationViewIndex">1</span> (<span id="annotationTotalViews">0</span> annotated so far)</div>
             </div>
 
             <div class="canvas-container mb-3">
@@ -358,8 +371,9 @@
             </div>
             <div class="d-grid gap-2">
                 <button id="clearPoints" class="btn btn-warning">Clear Points</button>
-                <button id="doneWithObject" class="btn btn-success">Done with Object</button>
-                
+                <button id="addAnotherFrame" class="btn btn-primary">+ Add Another Frame</button>
+                <button id="doneWithObject" class="btn btn-success" disabled title="Annotate at least one frame first">Done with this Object</button>
+                <button id="editObjectsFromStep4" class="btn btn-outline-secondary">Edit Objects (Step 2)</button>
                 <button id="backToStep3" class="btn btn-secondary">Back</button>
             </div>
             <div id="processingStatus" class="alert alert-info mt-3 d-none"></div>
@@ -473,15 +487,20 @@
         let currentVideoIndex = 1; // 1 or 2
         let currentStep = 1;
         let totalObjects = 0;
-        let objectConfigs = []; // {name, number, inVideo1, inVideo2}
-        let currentObjectIndex = 0;
+        // objectConfigs is the single source of truth for objects and their
+        // annotation progress. Each entry:
+        // {
+        //   original_obj_idx,           // stable id, assigned once, never reused while alive
+        //   name, number, deformability, inVideo1, inVideo2,
+        //   viewsVideo1: [{view_idx, frame_idx}],  // annotated frames, in order
+        //   viewsVideo2: [{view_idx, frame_idx}],
+        //   nextViewIdxVideo1, nextViewIdxVideo2,  // monotonic counters, never reused
+        //   doneVideo1, doneVideo2                 // explicitly marked complete
+        // }
+        let objectConfigs = [];
         let completedObjects = {
             video1: new Set(),
             video2: new Set()
-        };
-        let completedViews = {
-            video1: {}, // Will contain {objectIdx: Set of completed view indices}
-            video2: {}
         };
         let currentFrameIdx = 0;
         let canvasWidth = 0;
@@ -500,6 +519,14 @@
             });
             document.getElementById('step' + step).classList.add('active');
             currentStep = step;
+
+            // The Save/Exit toolbar is available throughout Steps 3 and 4
+            // (frame selection and annotation), where there's always
+            // in-progress work worth saving or ending.
+            const toolbar = document.getElementById('annotationToolbar');
+            if (toolbar) {
+                toolbar.style.display = (step === 3 || step === 4) ? 'flex' : 'none';
+            }
         }
 
         // Upload videos
@@ -577,94 +604,144 @@
             });
         });
 
-        // Generate object configuration rows
-        document.getElementById('generateObjectRows').addEventListener('click', function() {
-            // Get the number of objects to create if CSV loading fails
-            const objectNum = parseInt(document.getElementById('objectNum').value) || 0;
-            
-            // Function to create empty rows
-            function createEmptyRows(count) {
-                const container = document.getElementById('objectConfigContainer');
-                container.innerHTML = '';
-                
-                for (let i = 0; i < count; i++) {
-                    const row = document.createElement('div');
-                    row.className = 'object-config-row';
-                    
-                    row.innerHTML = `
-                        <div class="empty-space mb-3 mt-2" style="width: 10px;"></div>
-                        <label for="objectName${i}">Object ${i+1}:</label>
-                        <input type="text" class="form-control" id="objectName${i}" placeholder="Label (e.g., book)" required>
-                        <input type="number" class="form-control" id="objectNumber${i}" min="1" max="10" value="1" placeholder="Number">
-                        
-                        <div class="empty-space mb-3 mt-2" style="width: 10px;"></div>
+        // ------------------------------------------------------------------
+        // Step 2: object configuration rows (add / delete, no view count)
+        // ------------------------------------------------------------------
 
-                        <div class="object-appearance">
-                            <div class="d-flex align-items-center">
-                                <div class="form-check me-2">
-                                    <input class="form-check-input video-select" type="checkbox" id="inVideo1_${i}" data-video="1" data-object="${i}" checked>
-                                    <label class="form-check-label" for="inVideo1_${i}">Video 1</label>
-                                </div>
-                                <select class="form-select view-count ms-2" id="viewsVideo1_${i}" style="width: 100px;">
-                                    <option value="1">1 View</option>
-                                    <option value="2" selected>2 Views</option>
-                                    <option value="3">3 Views</option>
-                                    <option value="4">4 Views</option>
-                                    <option value="5">5 Views</option>
-                                </select>
-                            </div>
-                            <div class="d-flex align-items-center">
-                                <div class="form-check me-2">
-                                    <input class="form-check-input video-select" type="checkbox" id="inVideo2_${i}" data-video="2" data-object="${i}" checked>
-                                    <label class="form-check-label" for="inVideo2_${i}">Video 2</label>
-                                </div>
-                                <select class="form-select view-count ms-2" id="viewsVideo2_${i}" style="width: 100px;">
-                                    <option value="1">1 View</option>
-                                    <option value="2" selected>2 Views</option>
-                                    <option value="3">3 Views</option>
-                                    <option value="4">4 Views</option>
-                                    <option value="5">5 Views</option>
-                                </select>
-                            </div>
+        // Smallest non-negative integer not currently used as an object id,
+        // either by a live row in the DOM or an entry in objectConfigs.
+        // Keeps ids stable and reusable (fills gaps left by deletions) so
+        // SAM2 object ids (original_obj_idx+1 [+ view_idx*100]) never collide.
+        function allocateObjectId() {
+            const used = new Set();
+            document.querySelectorAll('#objectConfigContainer .object-config-row').forEach(row => {
+                used.add(parseInt(row.dataset.objId));
+            });
+            objectConfigs.forEach(cfg => used.add(cfg.original_obj_idx));
+            let id = 0;
+            while (used.has(id)) id++;
+            return id;
+        }
+
+        // Build (and insert) one object-config row. `prefill` is optional:
+        // {original_obj_idx, name, number, deformability, inVideo1, inVideo2, hasProgress}
+        function addObjectRow(prefill) {
+            const container = document.getElementById('objectConfigContainer');
+            const id = (prefill && prefill.original_obj_idx !== undefined) ? prefill.original_obj_idx : allocateObjectId();
+            const name = prefill && prefill.name !== undefined ? prefill.name : '';
+            const number = prefill && prefill.number !== undefined ? prefill.number : 1;
+            const deformability = prefill && prefill.deformability ? prefill.deformability : 'rigid';
+            const inVideo1 = prefill ? !!prefill.inVideo1 : true;
+            const inVideo2 = prefill ? !!prefill.inVideo2 : true;
+            const hasProgress = prefill && prefill.hasProgress;
+
+            const row = document.createElement('div');
+            row.className = 'object-config-row';
+            row.dataset.objId = id;
+
+            row.innerHTML = `
+                <div class="empty-space mb-3 mt-2" style="width: 10px;"></div>
+                <label for="objectName${id}">Object:</label>
+                <input type="text" class="form-control" id="objectName${id}" placeholder="Label (e.g., book)" value="${name}" required>
+                <input type="number" class="form-control" id="objectNumber${id}" min="1" max="10" value="${number}" placeholder="Number">
+
+                <div class="empty-space mb-3 mt-2" style="width: 10px;"></div>
+
+                <div class="object-appearance">
+                    <div class="d-flex align-items-center">
+                        <div class="form-check me-2">
+                            <input class="form-check-input video-select" type="checkbox" id="inVideo1_${id}" data-video="1" data-object="${id}" ${inVideo1 ? 'checked' : ''}>
+                            <label class="form-check-label" for="inVideo1_${id}">Video 1</label>
                         </div>
-
-                        <div class="empty-space mb-3 mt-2" style="width: 30px;"></div>
-
-                        <div class="object-properties mb-3 mt-2">
-                            <div class="object-property-section">
-                                <label class="form-label">Deformability:</label>
-                                <div class="form-check">
-                                    <input class="form-check-input" type="radio" name="deformability_${i}" id="rigid_${i}" value="rigid" checked>
-                                    <label class="form-check-label" for="rigid_${i}">Rigid</label>
-                                </div>
-                                <div class="form-check">
-                                    <input class="form-check-input" type="radio" name="deformability_${i}" id="deformable_${i}" value="deformable">
-                                    <label class="form-check-label" for="deformable_${i}">Deformable</label>
-                                </div>
-                            </div>
+                    </div>
+                    <div class="d-flex align-items-center">
+                        <div class="form-check me-2">
+                            <input class="form-check-input video-select" type="checkbox" id="inVideo2_${id}" data-video="2" data-object="${id}" ${inVideo2 ? 'checked' : ''}>
+                            <label class="form-check-label" for="inVideo2_${id}">Video 2</label>
                         </div>
-                    `;
-                    container.appendChild(row);
+                    </div>
+                </div>
 
-                    // Add event listeners for the checkboxes to enable/disable selects
-                    const video1Checkbox = row.querySelector(`#inVideo1_${i}`);
-                    const video2Checkbox = row.querySelector(`#inVideo2_${i}`);
-                    const viewsVideo1Select = row.querySelector(`#viewsVideo1_${i}`);
-                    const viewsVideo2Select = row.querySelector(`#viewsVideo2_${i}`);
-                    
-                    video1Checkbox.addEventListener('change', function() {
-                        viewsVideo1Select.disabled = !this.checked;
-                    });
-                    
-                    video2Checkbox.addEventListener('change', function() {
-                        viewsVideo2Select.disabled = !this.checked;
-                    });
+                <div class="empty-space mb-3 mt-2" style="width: 30px;"></div>
+
+                <div class="object-properties mb-3 mt-2">
+                    <div class="object-property-section">
+                        <label class="form-label">Deformability:</label>
+                        <div class="form-check">
+                            <input class="form-check-input" type="radio" name="deformability_${id}" id="rigid_${id}" value="rigid" ${deformability === 'rigid' ? 'checked' : ''}>
+                            <label class="form-check-label" for="rigid_${id}">Rigid</label>
+                        </div>
+                        <div class="form-check">
+                            <input class="form-check-input" type="radio" name="deformability_${id}" id="deformable_${id}" value="deformable" ${deformability === 'deformable' ? 'checked' : ''}>
+                            <label class="form-check-label" for="deformable_${id}">Deformable</label>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="empty-space mb-3 mt-2" style="width: 10px;"></div>
+                <button type="button" class="btn btn-outline-danger btn-sm delete-object-row" title="Delete this object">&times; Delete</button>
+                ${hasProgress ? '<small class="text-muted d-block">Has existing annotation progress - deleting will discard it.</small>' : ''}
+            `;
+            container.appendChild(row);
+
+            row.querySelector('.delete-object-row').addEventListener('click', function() {
+                if (hasProgress && !confirm('This object has annotation progress. Delete it and its annotations?')) {
+                    return;
                 }
-                
-                totalObjects = count;
+                row.remove();
+            });
+
+            return row;
+        }
+
+        // Rebuild the step-2 rows from the current objectConfigs (used when
+        // returning to step 2 mid-annotation, so progress isn't lost).
+        function renderObjectConfigRowsFromConfigs() {
+            const container = document.getElementById('objectConfigContainer');
+            container.innerHTML = '';
+            objectConfigs.forEach(cfg => {
+                const hasProgress = (cfg.viewsVideo1 && cfg.viewsVideo1.length > 0) ||
+                                     (cfg.viewsVideo2 && cfg.viewsVideo2.length > 0);
+                addObjectRow({
+                    original_obj_idx: cfg.original_obj_idx,
+                    name: cfg.name,
+                    number: cfg.number,
+                    deformability: cfg.deformability,
+                    inVideo1: cfg.inVideo1,
+                    inVideo2: cfg.inVideo2,
+                    hasProgress: hasProgress
+                });
+            });
+        }
+
+        // Enter step 2 for editing (preserves existing rows/progress).
+        function enterStep2ForEditing() {
+            if (objectConfigs.length > 0) {
+                renderObjectConfigRowsFromConfigs();
             }
-            
-            // Check if we have a session ID
+            showStep(2);
+        }
+
+        // "+ Add Object" button: appends a single empty row without touching
+        // any existing rows.
+        document.getElementById('addObjectRowBtn').addEventListener('click', function() {
+            addObjectRow();
+        });
+
+        // Generate object configuration rows (bulk create / CSV prefill).
+        // Only meant for the initial build - if you're editing an existing
+        // configuration mid-annotation, use "+ Add Object" / row delete
+        // instead so progress isn't wiped out.
+        document.getElementById('generateObjectRows').addEventListener('click', function() {
+            const objectNum = parseInt(document.getElementById('objectNum').value) || 0;
+
+            function createEmptyRows(count) {
+                document.getElementById('objectConfigContainer').innerHTML = '';
+                for (let i = 0; i < count; i++) {
+                    addObjectRow();
+                }
+            }
+
             if (!sessionId) {
                 console.log('No session ID available, creating empty rows');
                 if (objectNum > 0) {
@@ -674,7 +751,7 @@
                 }
                 return;
             }
-            
+
             // Try to fetch objects from CSV
             fetch(`/api/get_objects_from_csv?session_id=${encodeURIComponent(sessionId)}`)
                 .then(response => {
@@ -696,104 +773,31 @@
                         }
                         return;
                     }
-                    
-                    // Generate rows based on the objects
-                    const container = document.getElementById('objectConfigContainer');
-                    container.innerHTML = '';
-                    
-                    objects.forEach((obj, i) => {
-                        const row = document.createElement('div');
-                        row.className = 'object-config-row';
-                        
+
+                    document.getElementById('objectConfigContainer').innerHTML = '';
+                    objects.forEach(obj => {
                         // Parse object name to check for _NUM suffix
                         let objectName = obj.name;
                         let objectNumber = 1;
-                        
-                        // Check if name ends with _NUMBER pattern
                         const nameParts = obj.name.match(/^(.+)_(\d+)$/);
                         if (nameParts) {
-                            objectName = nameParts[1];  // The part before _NUMBER
-                            objectNumber = parseInt(nameParts[2]);  // The number part
+                            objectName = nameParts[1];
+                            objectNumber = parseInt(nameParts[2]);
                         }
-                        
-                        row.innerHTML = `
-                            <div class="empty-space mb-3 mt-2" style="width: 10px;"></div>
-                            <label for="objectName${i}">Object ${i+1}:</label>
-                            <input type="text" class="form-control" id="objectName${i}" placeholder="Label (e.g., book)" value="${objectName}" required>
-                            <input type="number" class="form-control" id="objectNumber${i}" min="1" max="10" value="${objectNumber}" placeholder="Number">
-                            
-                            <div class="empty-space mb-3 mt-2" style="width: 10px;"></div>
-
-                            <div class="object-appearance">
-                                <div class="d-flex align-items-center">
-                                    <div class="form-check me-2">
-                                        <input class="form-check-input video-select" type="checkbox" id="inVideo1_${i}" data-video="1" data-object="${i}" ${obj.inVideo1 ? 'checked' : ''}>
-                                        <label class="form-check-label" for="inVideo1_${i}">Video 1</label>
-                                    </div>
-                                    <select class="form-select view-count ms-2" id="viewsVideo1_${i}" style="width: 100px;" ${!obj.inVideo1 ? 'disabled' : ''}>
-                                        <option value="1">1 View</option>
-                                        <option value="2" selected>2 Views</option>
-                                        <option value="3">3 Views</option>
-                                        <option value="4">4 Views</option>
-                                        <option value="5">5 Views</option>
-                                    </select>
-                                </div>
-                                <div class="d-flex align-items-center">
-                                    <div class="form-check me-2">
-                                        <input class="form-check-input video-select" type="checkbox" id="inVideo2_${i}" data-video="2" data-object="${i}" ${obj.inVideo2 ? 'checked' : ''}>
-                                        <label class="form-check-label" for="inVideo2_${i}">Video 2</label>
-                                    </div>
-                                    <select class="form-select view-count ms-2" id="viewsVideo2_${i}" style="width: 100px;" ${!obj.inVideo2 ? 'disabled' : ''}>
-                                        <option value="1">1 View</option>
-                                        <option value="2" selected>2 Views</option>
-                                        <option value="3">3 Views</option>
-                                        <option value="4">4 Views</option>
-                                        <option value="5">5 Views</option>
-                                    </select>
-                                </div>
-                            </div>
-
-                            <div class="empty-space mb-3 mt-2" style="width: 30px;"></div>
-
-                            <div class="object-properties mb-3 mt-2">
-                                <div class="object-property-section">
-                                    <label class="form-label">Deformability:</label>
-                                    <div class="form-check">
-                                        <input class="form-check-input" type="radio" name="deformability_${i}" id="rigid_${i}" value="rigid" checked>
-                                        <label class="form-check-label" for="rigid_${i}">Rigid</label>
-                                    </div>
-                                    <div class="form-check">
-                                        <input class="form-check-input" type="radio" name="deformability_${i}" id="deformable_${i}" value="deformable">
-                                        <label class="form-check-label" for="deformable_${i}">Deformable</label>
-                                    </div>
-                                </div>
-                            </div>
-                        `;
-                        container.appendChild(row);
-
-                        // Add event listeners for the checkboxes to enable/disable selects
-                        const video1Checkbox = row.querySelector(`#inVideo1_${i}`);
-                        const video2Checkbox = row.querySelector(`#inVideo2_${i}`);
-                        const viewsVideo1Select = row.querySelector(`#viewsVideo1_${i}`);
-                        const viewsVideo2Select = row.querySelector(`#viewsVideo2_${i}`);
-                        
-                        video1Checkbox.addEventListener('change', function() {
-                            viewsVideo1Select.disabled = !this.checked;
-                        });
-                        
-                        video2Checkbox.addEventListener('change', function() {
-                            viewsVideo2Select.disabled = !this.checked;
+                        addObjectRow({
+                            name: objectName,
+                            number: objectNumber,
+                            inVideo1: obj.inVideo1,
+                            inVideo2: obj.inVideo2
                         });
                     });
-                    
-                    totalObjects = objects.length;
+
                     console.log(`Successfully loaded ${objects.length} objects from CSV`);
                 })
                 .catch(error => {
                     console.error('Error fetching objects from CSV:', error);
                     console.log('Falling back to manual object entry');
-                    
-                    // Fall back to creating empty rows
+
                     if (objectNum > 0) {
                         createEmptyRows(objectNum);
                     } else {
@@ -802,225 +806,501 @@
                 });
         });
 
-        // Configure objects
+        // Configure objects: reconcile DOM rows against the existing
+        // objectConfigs rather than resetting everything, so annotation
+        // progress on unchanged/edited objects survives a trip back to
+        // Step 2 (e.g. to add a forgotten object).
         document.getElementById('confirmObjectConfig').addEventListener('click', function() {
-            if (totalObjects === 0) {
-                alert('Please generate object rows first');
+            const rows = Array.from(document.querySelectorAll('#objectConfigContainer .object-config-row'));
+            if (rows.length === 0) {
+                alert('Please add at least one object');
                 return;
             }
-            
-            // Collect object configurations
-            objectConfigs = [];
+
+            const previousById = new Map(objectConfigs.map(cfg => [cfg.original_obj_idx, cfg]));
+            const seenIds = new Set();
+            const newObjectConfigs = [];
             let valid = true;
-            let anyObjectSelected = false;
-            
-            for (let i = 0; i < totalObjects; i++) {
-                const nameElement = document.getElementById(`objectName${i}`);
-                const numberElement = document.getElementById(`objectNumber${i}`);
-                const deformability = document.querySelector(`input[name="deformability_${i}"]:checked`).value;
-                const inVideo1 = document.getElementById(`inVideo1_${i}`).checked;
-                const inVideo2 = document.getElementById(`inVideo2_${i}`).checked;
-                
+
+            for (const row of rows) {
+                const id = parseInt(row.dataset.objId);
+                const nameElement = document.getElementById(`objectName${id}`);
+                const numberElement = document.getElementById(`objectNumber${id}`);
+                const deformability = document.querySelector(`input[name="deformability_${id}"]:checked`).value;
+                const inVideo1 = document.getElementById(`inVideo1_${id}`).checked;
+                const inVideo2 = document.getElementById(`inVideo2_${id}`).checked;
+
                 if (!nameElement.value.trim()) {
-                    alert(`Please enter a label for Object ${i+1}`);
+                    alert(`Please enter a label for object "${nameElement.value}"`);
                     valid = false;
                     break;
                 }
                 if (!inVideo1 && !inVideo2) {
-                    alert(`Object ${i+1} must appear in at least one video`);
+                    alert(`Object "${nameElement.value}" must appear in at least one video`);
                     valid = false;
                     break;
                 }
-                anyObjectSelected = true;
+                seenIds.add(id);
 
-                // Get number of views for each video
-                const viewsInVideo1 = inVideo1 ? parseInt(document.getElementById(`viewsVideo1_${i}`).value) : 0;
-                const viewsInVideo2 = inVideo2 ? parseInt(document.getElementById(`viewsVideo2_${i}`).value) : 0;
+                const prev = previousById.get(id);
+                const cfg = prev ? prev : {
+                    original_obj_idx: id,
+                    viewsVideo1: [],
+                    viewsVideo2: [],
+                    nextViewIdxVideo1: 0,
+                    nextViewIdxVideo2: 0,
+                    doneVideo1: false,
+                    doneVideo2: false
+                };
+                cfg.name = nameElement.value.trim();
+                cfg.number = parseInt(numberElement.value);
+                cfg.deformability = deformability;
+                cfg.inVideo1 = inVideo1;
+                cfg.inVideo2 = inVideo2;
 
-                objectConfigs.push({
-                    name: nameElement.value.trim(),
-                    number: parseInt(numberElement.value),
-                    deformability: deformability,
-                    inVideo1: inVideo1,
-                    inVideo2: inVideo2,
-                    viewsInVideo1: viewsInVideo1,
-                    viewsInVideo2: viewsInVideo2,
-                    // Initialize view tracking
-                    currentViewVideo1: 0,
-                    currentViewVideo2: 0,
-                    // Add these view tracking properties
-                    completedViewsVideo1: new Set(),
-                    completedViewsVideo2: new Set()
+                newObjectConfigs.push(cfg);
+            }
+
+            if (!valid) return;
+
+            // Objects that existed before but aren't in the DOM anymore were
+            // deleted - clear their SAM2 prompts server-side.
+            const removalRequests = [];
+            for (const [id, cfg] of previousById.entries()) {
+                if (!seenIds.has(id)) {
+                    removalRequests.push(
+                        fetch('/remove_object', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ session_id: sessionId, original_obj_idx: id })
+                        })
+                    );
+                }
+            }
+
+            // For objects kept but with a video unchecked that previously had
+            // annotated frames, clear those frames' SAM2 prompts.
+            for (const cfg of newObjectConfigs) {
+                if (!cfg.inVideo1 && cfg.viewsVideo1 && cfg.viewsVideo1.length > 0) {
+                    cfg.viewsVideo1.forEach(v => {
+                        removalRequests.push(
+                            fetch('/remove_object_view', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    session_id: sessionId, video_idx: 1,
+                                    original_obj_idx: cfg.original_obj_idx, view_idx: v.view_idx
+                                })
+                            })
+                        );
+                    });
+                    cfg.viewsVideo1 = [];
+                    cfg.nextViewIdxVideo1 = 0;
+                    cfg.doneVideo1 = false;
+                }
+                if (!cfg.inVideo2 && cfg.viewsVideo2 && cfg.viewsVideo2.length > 0) {
+                    cfg.viewsVideo2.forEach(v => {
+                        removalRequests.push(
+                            fetch('/remove_object_view', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    session_id: sessionId, video_idx: 2,
+                                    original_obj_idx: cfg.original_obj_idx, view_idx: v.view_idx
+                                })
+                            })
+                        );
+                    });
+                    cfg.viewsVideo2 = [];
+                    cfg.nextViewIdxVideo2 = 0;
+                    cfg.doneVideo2 = false;
+                }
+            }
+
+            Promise.all(removalRequests)
+                .then(() => {
+                    objectConfigs = newObjectConfigs;
+                    totalObjects = objectConfigs.length;
+
+                    // Rebuild the per-video queues as references into
+                    // objectConfigs (not copies) so progress made in Step 3/4
+                    // is reflected back here directly.
+                    videoData.video1.objectsToAnnotate = objectConfigs
+                        .filter(cfg => cfg.inVideo1)
+                        .map(cfg => Object.assign(cfg, { originalIndex: cfg.original_obj_idx }));
+                    videoData.video2.objectsToAnnotate = objectConfigs
+                        .filter(cfg => cfg.inVideo2)
+                        .map(cfg => Object.assign(cfg, { originalIndex: cfg.original_obj_idx }));
+
+                    // Recompute completed-object sets (array positions in the
+                    // filtered queues) from each object's doneVideoN flag.
+                    completedObjects.video1 = new Set(
+                        videoData.video1.objectsToAnnotate
+                            .map((cfg, idx) => cfg.doneVideo1 ? idx : -1)
+                            .filter(idx => idx >= 0)
+                    );
+                    completedObjects.video2 = new Set(
+                        videoData.video2.objectsToAnnotate
+                            .map((cfg, idx) => cfg.doneVideo2 ? idx : -1)
+                            .filter(idx => idx >= 0)
+                    );
+
+                    // Point currentObjectIndex at the first not-done object
+                    // for each video, defaulting to 0.
+                    videoData.video1.currentObjectIndex = Math.max(0,
+                        videoData.video1.objectsToAnnotate.findIndex(cfg => !cfg.doneVideo1));
+                    videoData.video2.currentObjectIndex = Math.max(0,
+                        videoData.video2.objectsToAnnotate.findIndex(cfg => !cfg.doneVideo2));
+
+                    // If one video has no objects, start with the other
+                    if (videoData.video1.objectsToAnnotate.length === 0 && videoData.video2.objectsToAnnotate.length > 0) {
+                        currentVideoIndex = 2;
+                    } else if (videoData.video1.objectsToAnnotate.length > 0) {
+                        currentVideoIndex = 1;
+                    }
+
+                    return fetch('/set_object_config', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ session_id: sessionId, object_configs: objectConfigs })
+                    });
+                })
+                .then(response => response.json())
+                .then(data => {
+                    if (data.error) {
+                        throw new Error(data.error);
+                    }
+
+                    updateObjectProgressIndicator();
+                    updateObjectDetailsUI();
+                    showStep(3);
+                })
+                .catch(error => {
+                    console.error('Error:', error);
+                    alert('Error: ' + error.message);
                 });
+        });
+
+        // Update object progress indicator
+        function updateObjectProgressIndicator() {
+            const progressContainer = document.getElementById('objectProgressIndicator');
+            progressContainer.innerHTML = '';
+
+            // Get current video objects
+            const currentVideoObjects = currentVideoIndex === 1
+                ? videoData.video1.objectsToAnnotate
+                : videoData.video2.objectsToAnnotate;
+
+            const currentCompletedObjects = currentVideoIndex === 1
+                ? completedObjects.video1
+                : completedObjects.video2;
+
+            for (let i = 0; i < currentVideoObjects.length; i++) {
+                const badge = document.createElement('div');
+                const isActive = i === (currentVideoIndex === 1 ? videoData.video1.currentObjectIndex : videoData.video2.currentObjectIndex);
+                const isCompleted = currentCompletedObjects.has(i);
+
+                badge.className = 'completion-badge';
+                if (isActive) badge.classList.add('active');
+                if (isCompleted) badge.classList.add('completed');
+
+                badge.textContent = i + 1;
+                badge.id = 'objectBadge' + i;
+                badge.style.cursor = 'pointer';
+                const obj = currentVideoObjects[i];
+                badge.title = `${obj.name}_${obj.number} - click to jump here`;
+
+                // Free navigation: click any object's badge to jump straight
+                // to it (regardless of completion state), so you can go back
+                // and forth between objects (e.g. edit object 1 while
+                // working on object 2, then jump to object 3, object 5, ...).
+                badge.addEventListener('click', function() {
+                    if (currentVideoIndex === 1) {
+                        videoData.video1.currentObjectIndex = i;
+                    } else {
+                        videoData.video2.currentObjectIndex = i;
+                    }
+                    updateObjectProgressIndicator();
+                    updateObjectDetailsUI();
+                    showStep(3);
+                });
+
+                progressContainer.appendChild(badge);
             }
-            
-            if (!valid || !anyObjectSelected) return;
-            
-            // Determine which objects need to be annotated for each video
-            videoData.video1.objectsToAnnotate = objectConfigs
-                .map((config, index) => ({ ...config, originalIndex: index }))
-                .filter(config => config.inVideo1);
-                
-            videoData.video2.objectsToAnnotate = objectConfigs
-                .map((config, index) => ({ ...config, originalIndex: index }))
-                .filter(config => config.inVideo2);
-            
-            // If one video has no objects, start with the other
-            if (videoData.video1.objectsToAnnotate.length === 0 && videoData.video2.objectsToAnnotate.length > 0) {
-                currentVideoIndex = 2;
-            } else {
-                currentVideoIndex = 1;
+
+            // Update video indicators
+            document.getElementById('currentVideoLabel').textContent = `Video ${currentVideoIndex}`;
+            document.getElementById('annotationVideoLabel').textContent = `Video ${currentVideoIndex}`;
+
+            updateVideoSwitcherState();
+        }
+
+        // Keep the Video 1 / Video 2 toolbar buttons in sync: highlight the
+        // active video, and disable a video's button if it has no objects
+        // to annotate (there's nothing to switch to).
+        function updateVideoSwitcherState() {
+            const btn1 = document.getElementById('switchVideo1Btn');
+            const btn2 = document.getElementById('switchVideo2Btn');
+            if (!btn1 || !btn2) return;
+
+            btn1.classList.toggle('active', currentVideoIndex === 1);
+            btn2.classList.toggle('active', currentVideoIndex === 2);
+            btn1.disabled = !videoData.video1.objectsToAnnotate.length;
+            btn2.disabled = !videoData.video2.objectsToAnnotate.length;
+        }
+
+        // Switch the annotation UI to video 1 or 2. Free navigation: unlike
+        // the old flow (which only ever auto-advanced video1 -> video2 once
+        // every object was done), this lets the user jump between videos at
+        // any time, in either direction.
+        function switchToVideo(n) {
+            if (n === currentVideoIndex) return;
+            if (!videoData['video' + n].objectsToAnnotate.length) return;
+
+            const objectConfig = getCurrentObjectConfig();
+            if (objectConfig) {
+                commitCurrentFrameIfAny(objectConfig);
             }
-            
-            // Reset indices and completion tracking
-            videoData.video1.currentObjectIndex = 0;
-            videoData.video2.currentObjectIndex = 0;
-            completedObjects.video1 = new Set();
-            completedObjects.video2 = new Set();
-            completedViews.video1 = {};
-            completedViews.video2 = {};
-            
-            // Initialize completedViews structure
-            videoData.video1.objectsToAnnotate.forEach((obj, idx) => {
-                completedViews.video1[idx] = new Set();
+
+            currentVideoIndex = n;
+            updateObjectProgressIndicator();
+            updateObjectDetailsUI();
+            showStep(3);
+        }
+
+        document.getElementById('switchVideo1Btn').addEventListener('click', function() {
+            switchToVideo(1);
+        });
+        document.getElementById('switchVideo2Btn').addEventListener('click', function() {
+            switchToVideo(2);
+        });
+
+        // Return the object config currently being worked on, or null.
+        function getCurrentObjectConfig() {
+            const currentVideoObjects = currentVideoIndex === 1
+                ? videoData.video1.objectsToAnnotate
+                : videoData.video2.objectsToAnnotate;
+            const currentObjectIdx = currentVideoIndex === 1
+                ? videoData.video1.currentObjectIndex
+                : videoData.video2.currentObjectIndex;
+            if (currentObjectIdx < 0 || currentObjectIdx >= currentVideoObjects.length) {
+                return null;
+            }
+            return currentVideoObjects[currentObjectIdx];
+        }
+
+        // Returns the list of objects still missing at least one annotated
+        // frame in a video they're assigned to, e.g.
+        // [{ name, number, missingVideos: ['Video 1', 'Video 2'] }, ...].
+        // Empty array means every object is fully annotated. Used to gate
+        // "Exit" and to warn before leaving via the top nav.
+        function getIncompleteObjects() {
+            const incomplete = [];
+            objectConfigs.forEach(cfg => {
+                const missingVideos = [];
+                if (cfg.inVideo1 && (!cfg.viewsVideo1 || cfg.viewsVideo1.length === 0)) {
+                    missingVideos.push('Video 1');
+                }
+                if (cfg.inVideo2 && (!cfg.viewsVideo2 || cfg.viewsVideo2.length === 0)) {
+                    missingVideos.push('Video 2');
+                }
+                if (missingVideos.length > 0) {
+                    incomplete.push({ name: cfg.name, number: cfg.number, missingVideos });
+                }
             });
-            
-            videoData.video2.objectsToAnnotate.forEach((obj, idx) => {
-                completedViews.video2[idx] = new Set();
+            return incomplete;
+        }
+
+        // "Done with this Object" is enabled once the current object has at
+        // least one already-committed frame, or the frame currently being
+        // annotated already has at least one point ready to commit.
+        function updateDoneButtonState() {
+            const doneBtn = document.getElementById('doneWithObject');
+            if (!doneBtn) return;
+
+            const objectConfig = getCurrentObjectConfig();
+            if (!objectConfig) {
+                doneBtn.disabled = true;
+                return;
+            }
+
+            const viewsArr = currentVideoIndex === 1 ? objectConfig.viewsVideo1 : objectConfig.viewsVideo2;
+            doneBtn.disabled = !((viewsArr && viewsArr.length > 0) || points.length > 0);
+        }
+
+        // Render the list of already-annotated frames for the current
+        // object/video as clickable numbered circles - click a circle to
+        // jump back into Step 4 and re-annotate that exact frame (its
+        // points get overwritten in place, not added as a new frame).
+        // Each also has a small "remove" control that clears that frame's
+        // prompts from SAM2 via /remove_object_view.
+        function renderAnnotatedFramesList() {
+            const container = document.getElementById('annotatedFramesList');
+            if (!container) return;
+            container.innerHTML = '';
+
+            const objectConfig = getCurrentObjectConfig();
+            if (!objectConfig) return;
+
+            const views = currentVideoIndex === 1 ? objectConfig.viewsVideo1 : objectConfig.viewsVideo2;
+
+            if (!views || views.length === 0) {
+                container.innerHTML = '<small class="text-muted">No frames annotated yet for this object.</small>';
+                return;
+            }
+
+            const label = document.createElement('div');
+            label.className = 'mb-1';
+            label.innerHTML = '<small class="text-muted">Click a frame to review/edit it:</small>';
+            container.appendChild(label);
+
+            const list = document.createElement('div');
+            list.className = 'd-flex flex-wrap gap-3';
+            views.forEach((view, i) => {
+                const item = document.createElement('div');
+                item.className = 'd-flex flex-column align-items-center';
+
+                const circle = document.createElement('div');
+                circle.className = 'completion-badge';
+                circle.style.cursor = 'pointer';
+                circle.textContent = i + 1;
+                circle.title = `Frame ${view.frame_idx} - click to review/edit`;
+                circle.addEventListener('click', function() {
+                    editAnnotatedFrame(objectConfig, view);
+                });
+
+                const removeBtn = document.createElement('button');
+                removeBtn.type = 'button';
+                removeBtn.className = 'btn btn-link btn-sm p-0 text-danger';
+                removeBtn.style.fontSize = '0.7rem';
+                removeBtn.textContent = 'remove';
+                removeBtn.title = 'Remove this frame';
+                removeBtn.addEventListener('click', function() {
+                    fetch('/remove_object_view', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            session_id: sessionId,
+                            video_idx: currentVideoIndex,
+                            original_obj_idx: objectConfig.original_obj_idx,
+                            view_idx: view.view_idx
+                        })
+                    })
+                    .then(response => response.json())
+                    .then(data => {
+                        if (data.error) throw new Error(data.error);
+                        const arr = currentVideoIndex === 1 ? objectConfig.viewsVideo1 : objectConfig.viewsVideo2;
+                        const idx = arr.findIndex(v => v.view_idx === view.view_idx);
+                        if (idx >= 0) arr.splice(idx, 1);
+                        renderAnnotatedFramesList();
+                    })
+                    .catch(error => {
+                        console.error('Error removing frame:', error);
+                        alert('Error removing frame: ' + error.message);
+                    });
+                });
+
+                item.appendChild(circle);
+                item.appendChild(removeBtn);
+                list.appendChild(item);
             });
-            
-            // Send object configurations to server
-            fetch('/set_object_config', {
+            container.appendChild(list);
+        }
+
+        // Jump directly into Step 4 to review/edit an already-annotated
+        // frame, reusing its existing view_idx (not allocating a new one) so
+        // new points submitted there overwrite that frame's SAM2 prompt in
+        // place rather than creating an additional frame.
+        function editAnnotatedFrame(objectConfig, view) {
+            currentViewIdx = view.view_idx;
+            currentFrameIdx = view.frame_idx;
+
+            imageCtx.clearRect(0, 0, imageCanvas.width, imageCanvas.height);
+            maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+            points = [];
+            labels = [];
+            updatePointsDisplay();
+
+            const status = currentVideoIndex === 1 ? "video1" : "video2";
+            fetch('/set_object_frame', {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     session_id: sessionId,
-                    object_configs: objectConfigs
+                    video_idx: currentVideoIndex,
+                    obj_idx: (currentVideoIndex === 1 ? videoData.video1.currentObjectIndex : videoData.video2.currentObjectIndex),
+                    original_obj_idx: objectConfig.original_obj_idx,
+                    frame_idx: view.frame_idx,
+                    status: status,
+                    view_idx: view.view_idx,
+                    is_reannotation: sessionStorage.getItem('reannotationMode') === 'true'
                 })
             })
             .then(response => response.json())
-            .then(data => {
-                if (data.error) {
-                    throw new Error(data.error);
+            .then(() => {
+                const viewsArr = currentVideoIndex === 1 ? objectConfig.viewsVideo1 : objectConfig.viewsVideo2;
+                const totalFrames = viewsArr.length;
+                // Position of this specific frame within the annotated list
+                // (matches the circle number clicked), not the total count.
+                const framePosition = viewsArr.findIndex(v => v.view_idx === view.view_idx) + 1;
+
+                document.getElementById('currentObjectLabel').textContent =
+                    `${objectConfig.name}_${objectConfig.number} (Frame ${framePosition})`;
+
+                loadFrame(view.frame_idx);
+
+                const annotationViewIndexEl = document.getElementById('annotationViewIndex');
+                const annotationTotalViewsEl = document.getElementById('annotationTotalViews');
+                if (annotationViewIndexEl && annotationTotalViewsEl) {
+                    annotationViewIndexEl.textContent = framePosition;
+                    annotationTotalViewsEl.textContent = totalFrames;
                 }
-                
-                // Create object progress indicators
-                updateObjectProgressIndicator();
-                
-                // Update UI for first object of first video
-                updateObjectDetailsUI();
-                
-                // Proceed to next step
-                showStep(3);
+
+                updateDoneButtonState();
+                showStep(4);
             })
             .catch(error => {
                 console.error('Error:', error);
                 alert('Error: ' + error.message);
             });
-        });
-
-        // Update object progress indicator
-        function updateObjectProgressIndicator() {
-                const progressContainer = document.getElementById('objectProgressIndicator');
-                progressContainer.innerHTML = '';
-            
-            // Get current video objects
-            const currentVideoObjects = currentVideoIndex === 1 
-                ? videoData.video1.objectsToAnnotate 
-                : videoData.video2.objectsToAnnotate;
-            
-            const currentCompletedObjects = currentVideoIndex === 1
-                ? completedObjects.video1
-                : completedObjects.video2;
-            
-            for (let i = 0; i < currentVideoObjects.length; i++) {
-                const badge = document.createElement('div');
-                const isActive = i === (currentVideoIndex === 1 ? videoData.video1.currentObjectIndex : videoData.video2.currentObjectIndex);
-                const isCompleted = currentCompletedObjects.has(i);
-                
-                badge.className = 'completion-badge';
-                if (isActive) badge.classList.add('active');
-                if (isCompleted) badge.classList.add('completed');
-                
-                badge.textContent = i + 1;
-                badge.id = 'objectBadge' + i;
-                    progressContainer.appendChild(badge);
-                }
-                
-            // Update video indicators
-            document.getElementById('currentVideoLabel').textContent = `Video ${currentVideoIndex}`;
-            document.getElementById('annotationVideoLabel').textContent = `Video ${currentVideoIndex}`;
         }
 
         // Update object details UI
         function updateObjectDetailsUI() {
-            // Get current video objects
-            const currentVideoObjects = currentVideoIndex === 1 
-                ? videoData.video1.objectsToAnnotate 
-                : videoData.video2.objectsToAnnotate;
-            
-            const currentObjectIdx = currentVideoIndex === 1
-                ? videoData.video1.currentObjectIndex
-                : videoData.video2.currentObjectIndex;
-        
-            if (currentObjectIdx >= currentVideoObjects.length) {
+            const objectConfig = getCurrentObjectConfig();
+            if (!objectConfig) {
                 // No more objects for this video
                 return;
             }
-            
-            const objectConfig = currentVideoObjects[currentObjectIdx];
-               
-            // When showing each object for annotation, also show which view we're on
-            const totalViews = currentVideoIndex === 1 
-                ? objectConfig.viewsInVideo1 
-                : objectConfig.viewsInVideo2;
 
-            const currentView = currentVideoIndex === 1 
-                ? objectConfig.currentViewVideo1 + 1
-                : objectConfig.currentViewVideo2 + 1;
+            const views = currentVideoIndex === 1 ? objectConfig.viewsVideo1 : objectConfig.viewsVideo2;
+            const frameCountSoFar = views ? views.length : 0;
 
-            // Get current view number (1-based for display)
             const currentViewIndexEl = document.getElementById('currentViewIndex');
             const totalViewsEl = document.getElementById('totalViews');
-            
             if (currentViewIndexEl && totalViewsEl) {
-                currentViewIndexEl.textContent = currentView;
-                totalViewsEl.textContent = totalViews;
+                currentViewIndexEl.textContent = frameCountSoFar + 1;
+                totalViewsEl.textContent = frameCountSoFar;
             }
-            
+
             // Update object name display
-            document.getElementById('currentObjectName').textContent = 
+            document.getElementById('currentObjectName').textContent =
                 `${objectConfig.name}_${objectConfig.number}`;
-            
-            // Update view counter display
-            document.getElementById('currentViewIndex').textContent = currentView;
-            document.getElementById('totalViews').textContent = totalViews;
-            
+
+            renderAnnotatedFramesList();
+
             // Update frame slider
-            const frameCount = currentVideoIndex === 1 
-                ? videoData.video1.frameCount 
+            const frameCount = currentVideoIndex === 1
+                ? videoData.video1.frameCount
                 : videoData.video2.frameCount;
-            
+
             const frameSlider = document.getElementById('frameSlider');
             frameSlider.min = 0;
             frameSlider.max = frameCount - 1;
             frameSlider.value = 0;
-            
+
             // Update frame display
             updateFrameDisplay(0);
-        }
-        // Optionally, you can add this to reset the view count when generating object rows
-        function resetVideoSelectCheckboxes() {
-            document.querySelectorAll('.video-select').forEach(checkbox => {
-                checkbox.checked = false;
-                const videoNum = checkbox.dataset.video;
-                const objectIdx = checkbox.dataset.object;
-                const viewSelect = document.getElementById(`viewsVideo${videoNum}_${objectIdx}`);
-                viewSelect.disabled = true;
-                viewSelect.value = "1";
-            });
         }
 
 
@@ -1060,9 +1340,14 @@
             showStep(1);
         });
 
-        // Go back to step 2
+        // Go back to step 2 - re-render rows from current objectConfigs so
+        // in-progress annotations aren't lost, then let the user add/delete
+        // objects freely.
         document.getElementById('backToStep2').addEventListener('click', function() {
-            showStep(2);
+            enterStep2ForEditing();
+        });
+        document.getElementById('editObjectsFromStep4').addEventListener('click', function() {
+            enterStep2ForEditing();
         });
 
         // Go back to step 3
@@ -1070,34 +1355,30 @@
             showStep(3);
         });
 
-        // Proceed to annotation
-        // Set object frame
+        // The view_idx allocated for the frame currently being annotated in
+        // step 4 (assigned when leaving step 3 via "Proceed to Annotation").
+        let currentViewIdx = 0;
+
+        // Proceed to annotation: allocate a new view_idx for this object and
+        // send the chosen frame to the server.
         document.getElementById('goToAnnotation').addEventListener('click', function() {
             const frameIdx = parseInt(document.getElementById('frameSlider').value);
             const status = currentVideoIndex === 1 ? "video1" : "video2";
-            
-            // Get current object
-            const currentVideoObjects = currentVideoIndex === 1 
-                ? videoData.video1.objectsToAnnotate 
-                : videoData.video2.objectsToAnnotate;
-            
-            const currentObjectIdx = currentVideoIndex === 1
-                ? videoData.video1.currentObjectIndex
-                : videoData.video2.currentObjectIndex;
-            
-            const objectConfig = currentVideoObjects[currentObjectIdx];
-            
-            // Get current view for this object in this video
-            const currentView = currentVideoIndex === 1 
-                ? objectConfig.currentViewVideo1 
-                : objectConfig.currentViewVideo2;
-            
+
+            const objectConfig = getCurrentObjectConfig();
+            if (!objectConfig) return;
+
+            // Allocate a fresh, never-reused view_idx for this frame.
+            currentViewIdx = currentVideoIndex === 1
+                ? objectConfig.nextViewIdxVideo1++
+                : objectConfig.nextViewIdxVideo2++;
+
             // Clear previous mask and points
             maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
             points = [];
             labels = [];
             updatePointsDisplay();
-            
+
             // Send object frame information to server with view info
             fetch('/set_object_frame', {
                 method: 'POST',
@@ -1107,12 +1388,11 @@
                 body: JSON.stringify({
                     session_id: sessionId,
                     video_idx: currentVideoIndex,
-                    obj_idx: currentObjectIdx,
-                    original_obj_idx: objectConfig.originalIndex,
+                    obj_idx: (currentVideoIndex === 1 ? videoData.video1.currentObjectIndex : videoData.video2.currentObjectIndex),
+                    original_obj_idx: objectConfig.original_obj_idx,
                     frame_idx: frameIdx,
                     status: status,
-                    view_idx: currentView,
-                    total_views: currentVideoIndex === 1 ? objectConfig.viewsInVideo1 : objectConfig.viewsInVideo2,
+                    view_idx: currentViewIdx,
                     is_reannotation: sessionStorage.getItem('reannotationMode') === 'true'
                 })
             })
@@ -1120,28 +1400,26 @@
             .then(data => {
                 // Update current frame index for annotation
                 currentFrameIdx = frameIdx;
-                
-                // Set object label display with view information
-                const totalViews = currentVideoIndex === 1 
-                    ? objectConfig.viewsInVideo1 
-                    : objectConfig.viewsInVideo2;
-                
-                document.getElementById('currentObjectLabel').textContent = 
-                    `${objectConfig.name}_${objectConfig.number} (View ${currentView + 1}/${totalViews})`;
-                
+
+                const framesSoFar = currentVideoIndex === 1 ? objectConfig.viewsVideo1.length : objectConfig.viewsVideo2.length;
+
+                document.getElementById('currentObjectLabel').textContent =
+                    `${objectConfig.name}_${objectConfig.number} (Frame ${framesSoFar + 1})`;
+
                 // Load the frame for annotation
                 loadFrame(frameIdx);
 
-                // In the goToAnnotation function, before showStep(4)
                 // Update annotation view information
                 const annotationViewIndexEl = document.getElementById('annotationViewIndex');
                 const annotationTotalViewsEl = document.getElementById('annotationTotalViews');
 
                 if (annotationViewIndexEl && annotationTotalViewsEl) {
-                    annotationViewIndexEl.textContent = currentView + 1;
-                    annotationTotalViewsEl.textContent = totalViews;
+                    annotationViewIndexEl.textContent = framesSoFar + 1;
+                    annotationTotalViewsEl.textContent = framesSoFar;
                 }
-                
+
+                updateDoneButtonState();
+
                 // Go to annotation step
                 showStep(4);
             })
@@ -1237,10 +1515,11 @@
             // Add the point
             points.push([x, y]);
             labels.push(label);
-            
+
             // Update visual display
             updatePointsDisplay();
-            
+            updateDoneButtonState();
+
             // Send points to server for processing
             processPoints();
         });
@@ -1273,23 +1552,19 @@
         // Process points with SAM2
         function processPoints() {
             if (points.length === 0) return;
-            
+
             // Show processing status
             document.getElementById('processingStatus').textContent = 'Processing...';
             document.getElementById('processingStatus').classList.remove('d-none');
-            
+
             // Get current object index in video
             const currentObjectIdx = currentVideoIndex === 1
                 ? videoData.video1.currentObjectIndex
                 : videoData.video2.currentObjectIndex;
-            
-            // Get current object configuration
-            const currentVideoObjects = currentVideoIndex === 1 
-                ? videoData.video1.objectsToAnnotate 
-                : videoData.video2.objectsToAnnotate;
-            
-            const objectConfig = currentVideoObjects[currentObjectIdx];
-            
+
+            const objectConfig = getCurrentObjectConfig();
+            if (!objectConfig) return;
+
             fetch('/process_clicks', {
                 method: 'POST',
                 headers: {
@@ -1300,7 +1575,8 @@
                     video_idx: currentVideoIndex,
                     frame_idx: currentFrameIdx,
                     obj_idx: currentObjectIdx,
-                    original_obj_idx: objectConfig.originalIndex,
+                    original_obj_idx: objectConfig.original_obj_idx,
+                    view_idx: currentViewIdx,
                     points: points,
                     labels: labels
                 })
@@ -1336,90 +1612,105 @@
             updatePointsDisplay();
             maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
             document.getElementById('processingStatus').classList.add('d-none');
+            updateDoneButtonState();
         });
 
+        // Record the frame currently being annotated (if any points were
+        // placed) as a completed view on the current object, and reset the
+        // canvas/points for the next frame.
+        function commitCurrentFrameIfAny(objectConfig) {
+            if (points.length === 0) return false;
 
-        // Modify the Done with Object button handler
-        document.getElementById('doneWithObject').addEventListener('click', function() {
-            // Get current object
-            const currentObjectIdx = currentVideoIndex === 1
-                ? videoData.video1.currentObjectIndex
-                : videoData.video2.currentObjectIndex;
-            
-            const currentVideoObjects = currentVideoIndex === 1 
-                ? videoData.video1.objectsToAnnotate 
-                : videoData.video2.objectsToAnnotate;
-            
-
-            const objectConfig = currentVideoObjects[currentObjectIdx];                
-            // Mark current view as completed
-            if (currentVideoIndex === 1) {
-                objectConfig.completedViewsVideo1.add(objectConfig.currentViewVideo1);
-            } else {
-                objectConfig.completedViewsVideo2.add(objectConfig.currentViewVideo2);
+            const viewsArr = currentVideoIndex === 1 ? objectConfig.viewsVideo1 : objectConfig.viewsVideo2;
+            if (!viewsArr.some(v => v.view_idx === currentViewIdx)) {
+                viewsArr.push({ view_idx: currentViewIdx, frame_idx: currentFrameIdx });
             }
-            
-            // Get the total number of views for this object in this video
-            const totalViews = currentVideoIndex === 1 
-                ? objectConfig.viewsInVideo1 
-                : objectConfig.viewsInVideo2;
-            
-            // Check if all views for this object in this video are completed
-            const completedViews = currentVideoIndex === 1 
-                ? objectConfig.completedViewsVideo1.size 
-                : objectConfig.completedViewsVideo2.size;
-            
-            // Clear canvases
+
             imageCtx.clearRect(0, 0, imageCanvas.width, imageCanvas.height);
             maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
             points = [];
             labels = [];
             updatePointsDisplay();
-            
-            if (completedViews < totalViews) {
-                // Move to the next view of the same object
-                if (currentVideoIndex === 1) {
-                    objectConfig.currentViewVideo1++;
-                } else {
-                    objectConfig.currentViewVideo2++;
-                }
-                
-                // Update UI for next view
-                updateObjectProgressIndicator();
-                updateObjectDetailsUI();
-                showStep(3); // Go back to frame selection for the next view
+            return true;
+        }
+
+        // "+ Add Another Frame": commit the current frame and go back to the
+        // frame picker for the same object so another frame can be added.
+        document.getElementById('addAnotherFrame').addEventListener('click', function() {
+            const objectConfig = getCurrentObjectConfig();
+            if (!objectConfig) return;
+
+            if (!commitCurrentFrameIfAny(objectConfig)) {
+                alert('Please add at least one point before adding another frame.');
+                return;
+            }
+
+            updateDoneButtonState();
+            updateObjectProgressIndicator();
+            updateObjectDetailsUI();
+            showStep(3);
+        });
+
+        // "Done with this Object": always visible, but disabled (see
+        // updateDoneButtonState) until the object has at least one annotated
+        // frame. Commits any in-progress frame, then advances to the next
+        // object (or next video, or finish).
+        document.getElementById('doneWithObject').addEventListener('click', function() {
+            const currentObjectIdx = currentVideoIndex === 1
+                ? videoData.video1.currentObjectIndex
+                : videoData.video2.currentObjectIndex;
+
+            const objectConfig = getCurrentObjectConfig();
+            if (!objectConfig) return;
+
+            commitCurrentFrameIfAny(objectConfig);
+
+            const viewsArr = currentVideoIndex === 1 ? objectConfig.viewsVideo1 : objectConfig.viewsVideo2;
+            if (viewsArr.length === 0) {
+                // Safety net - the button should be disabled in this state,
+                // so this shouldn't normally be reachable.
+                updateDoneButtonState();
+                return;
+            }
+
+            // Mark the object as done for this video
+            if (currentVideoIndex === 1) {
+                objectConfig.doneVideo1 = true;
+                completedObjects.video1.add(currentObjectIdx);
             } else {
-                // All views of this object are completed, mark the object as completed
-                if (currentVideoIndex === 1) {
-                    completedObjects.video1.add(currentObjectIdx);
+                objectConfig.doneVideo2 = true;
+                completedObjects.video2.add(currentObjectIdx);
+            }
+
+            // Check if all objects in current video are completed
+            const allCompleted = currentVideoIndex === 1
+                ? completedObjects.video1.size >= videoData.video1.objectsToAnnotate.length
+                : completedObjects.video2.size >= videoData.video2.objectsToAnnotate.length;
+
+            if (allCompleted) {
+                // Move to the next video if it has unstarted objects.
+                if (currentVideoIndex === 1 && videoData.video2.objectsToAnnotate.length > 0) {
+                    currentVideoIndex = 2;
+                    updateObjectProgressIndicator();
+                    updateObjectDetailsUI();
+                    showStep(3); // Go to frame selection for the first object in video 2
+                } else if (sessionStorage.getItem('reannotationMode') === 'true') {
+                    // Reannotation is a distinct, self-contained flow: finishing
+                    // the last object auto-saves, cleans up, and returns to the
+                    // review page - unchanged from before.
+                    finishAnnotation();
                 } else {
-                    completedObjects.video2.add(currentObjectIdx);
-                }
-                
-                // Reset view counters for this object
-                objectConfig.currentViewVideo1 = 0;
-                objectConfig.currentViewVideo2 = 0;
-                
-                // Check if all objects in current video are completed
-                const allCompleted = currentVideoIndex === 1
-                    ? completedObjects.video1.size >= videoData.video1.objectsToAnnotate.length
-                    : completedObjects.video2.size >= videoData.video2.objectsToAnnotate.length;
-                
-                if (allCompleted) {
-                    // Move to the next video or finish
-                    if (currentVideoIndex === 1 && videoData.video2.objectsToAnnotate.length > 0) {
-                        currentVideoIndex = 2;
-                        updateObjectProgressIndicator();
-                        updateObjectDetailsUI();
-                        showStep(3); // Go to frame selection for the first object in video 2
-                    } else {
-                        // We're done with all objects in all videos
-                        finishAnnotation();
-                    }
-                } else {
-                    // Move to the next object in the current video
+                    // Normal annotation: marking every object done never ends
+                    // the session by itself - just land back on the per-object
+                    // hub (moveToNextObject already handles "everything is
+                    // already done" gracefully, cycling to some object without
+                    // looping forever). Use the "Save Annotation" / "Exit"
+                    // toolbar buttons to persist progress or end the session.
                     moveToNextObject();
                 }
+            } else {
+                // Move to the next object in the current video
+                moveToNextObject();
             }
         });
 
@@ -1558,25 +1849,14 @@
         }
 
 
-        function finishAnnotation(isReannotation = false) {
-            // Check if we're in reannotation mode
-            if (sessionStorage.getItem('reannotationMode') === 'true') {
-                isReannotation = true;
-            }
-            
-            // Create a status div instead of using the undefined statusDiv variable
-            const statusDiv = document.createElement('div');
-            statusDiv.className = 'alert alert-info';
-            statusDiv.textContent = 'Annotation data saved for offline processing.';
-            document.getElementById('step4').appendChild(statusDiv);            
-            // Show processing status
-            document.getElementById('processingStatus').textContent = isReannotation ? 
-                'Updating annotations for selected objects...' : 
-                'Processing annotation data...';
-            document.getElementById('processingStatus').classList.remove('d-none', 'alert-danger');
-            document.getElementById('processingStatus').classList.add('alert-info');
-            
-            fetch('/finish_annotation', {
+        // Persist the current annotation state to inference_data.pkl.
+        // Non-destructive and safe to call repeatedly - the server just
+        // overwrites the pkl and updates/inserts its annotation_log.json
+        // entry each time (see /finish_annotation in backend.py). Does NOT
+        // clean up the session or navigate away; callers decide that.
+        function saveAnnotationProgress() {
+            const isReannotation = sessionStorage.getItem('reannotationMode') === 'true';
+            return fetch('/finish_annotation', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'
@@ -1591,71 +1871,59 @@
                 if (data.error) {
                     throw new Error(data.error);
                 }
-                
-                if (isReannotation) {
-                    // Show success message for reannotation
-                    document.getElementById('processingStatus').textContent = 
-                        'Reannotation complete! You will be redirected back to the review page...';
-                    
-                    // Clear reannotation flags
-                    sessionStorage.removeItem('reannotationMode');
-                    localStorage.removeItem('reannotationSessionId');
-                    
-                    // Clean up memory from server
-                    fetch('/cleanup_session', {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json'
-                        },
-                        body: JSON.stringify({
-                            session_id: sessionId
-                        })
-                    }).catch(error => {
-                        console.error('Error during cleanup:', error);
-                        // Non-critical error, so just log it
-                    });
+                return data;
+            });
+        }
 
-                    // Redirect back to review page
-                    setTimeout(() => {
-                        window.location.href = `/review`;
-                    }, 3000);
-                } else {
-                    // Create notification for user
-                    const resultDiv = document.createElement('div');
-                    resultDiv.className = 'alert alert-success mt-3';
-                    resultDiv.innerHTML = `
-                        <p><strong>Your annotations have been saved successfully!</strong></p>
-                        <p>The segmentation masks will be generated offline.</p>
-                        <p>You can now start a new annotation or close this window.</p>
-                    `;
-                    document.getElementById('step4').appendChild(resultDiv);
-                    
-                    // Add button to start over
-                    const newSessionBtn = document.createElement('button');
-                    newSessionBtn.className = 'btn btn-primary mt-3 me-2';
-                    newSessionBtn.textContent = 'Start New Annotation';
-                    newSessionBtn.addEventListener('click', function() {
-                        resetUIState();
-                    });
-                    document.getElementById('step4').appendChild(newSessionBtn);
-                    
-                    // Clean up memory from server
-                    fetch('/cleanup_session', {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json'
-                        },
-                        body: JSON.stringify({
-                            session_id: sessionId
-                        })
-                    }).catch(error => {
-                        console.error('Error during cleanup:', error);
-                        // Non-critical error, so just log it
-                    });
-                }
+        // Reannotation is a distinct, self-contained flow: finishing the
+        // last object auto-saves, cleans up the session, and returns to the
+        // review page. Unlike normal annotation, marking the last object
+        // done here is meant to be a one-way "I'm finished reannotating"
+        // action, since it's reached from the review workflow.
+        function finishAnnotation() {
+            // The session is deleted server-side below, but the page stays up
+            // until the redirect. Freeze it so a stray click can't request
+            // frames from the deleted session; the error alert that causes
+            // would also hold up the redirect until it's dismissed.
+            const mainContainer = document.querySelector('.main-container');
+            mainContainer.inert = true;
+
+            document.getElementById('processingStatus').textContent = 'Updating annotations for selected objects...';
+            document.getElementById('processingStatus').classList.remove('d-none', 'alert-danger');
+            document.getElementById('processingStatus').classList.add('alert-info');
+
+            saveAnnotationProgress()
+            .then(() => {
+                document.getElementById('processingStatus').textContent =
+                    'Reannotation complete! You will be redirected back to the review page...';
+
+                // Clear reannotation flags
+                sessionStorage.removeItem('reannotationMode');
+                localStorage.removeItem('reannotationSessionId');
+
+                // Clean up memory from server
+                fetch('/cleanup_session', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({
+                        session_id: sessionId
+                    })
+                }).catch(error => {
+                    console.error('Error during cleanup:', error);
+                    // Non-critical error, so just log it
+                });
+
+                // Redirect back to review page
+                setTimeout(() => {
+                    window.location.href = `/review`;
+                }, 3000);
             })
             .catch(error => {
                 console.error('Error:', error);
+                // The save failed and the session still exists, so let the user retry.
+                mainContainer.inert = false;
                 // Create a status div here too for error handling
                 const statusDiv = document.createElement('div');
                 statusDiv.className = 'alert alert-danger';
@@ -1663,6 +1931,101 @@
                 document.getElementById('step4').appendChild(statusDiv);
             });
         }
+
+        // "Save Annotation" toolbar button: persist current progress to
+        // inference_data.pkl without ending the session. Safe to click
+        // repeatedly as annotation continues - each call just overwrites
+        // the saved file with the latest state.
+        document.getElementById('saveAnnotationBtn').addEventListener('click', function() {
+            const statusEl = document.getElementById('annotationToolbarStatus');
+            const btn = this;
+            btn.disabled = true;
+            statusEl.textContent = 'Saving...';
+            statusEl.className = 'text-muted small';
+
+            saveAnnotationProgress()
+            .then(() => {
+                statusEl.textContent = 'Saved';
+                statusEl.className = 'text-success small';
+            })
+            .catch(error => {
+                console.error('Error saving annotation:', error);
+                statusEl.textContent = 'Error: ' + error.message;
+                statusEl.className = 'text-danger small';
+            })
+            .finally(() => {
+                btn.disabled = false;
+            });
+        });
+
+        // "Exit" toolbar button: save, then fully end the session (frees
+        // GPU memory and deletes temp frame directories server-side via
+        // /cleanup_session) and return to the upload page. This is the only
+        // control in the annotation flow that tears down the session, so it
+        // refuses to run until every object has at least one annotated
+        // frame in every video it's assigned to ("Save Annotation" has no
+        // such requirement - it's always available as a checkpoint).
+        document.getElementById('exitAnnotationBtn').addEventListener('click', function() {
+            const statusEl = document.getElementById('annotationToolbarStatus');
+
+            const incomplete = getIncompleteObjects();
+            if (incomplete.length > 0) {
+                const summary = incomplete
+                    .map(o => `${o.name}_${o.number} (${o.missingVideos.join(', ')})`)
+                    .join('; ');
+                statusEl.textContent = `Please annotate all objects first: ${summary}`;
+                statusEl.className = 'text-danger small';
+                return;
+            }
+
+            if (!confirm('Save and exit this annotation session? You will be returned to the upload page.')) {
+                return;
+            }
+
+            const btn = this;
+            btn.disabled = true;
+            statusEl.textContent = 'Saving before exit...';
+            statusEl.className = 'text-muted small';
+
+            saveAnnotationProgress()
+            .then(() => {
+                statusEl.textContent = 'Cleaning up...';
+                return fetch('/cleanup_session', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ session_id: sessionId })
+                });
+            })
+            .catch(error => {
+                // Non-critical: cleanup best-effort even if saving failed,
+                // so the user isn't stuck unable to leave the page.
+                console.error('Error during save/cleanup on exit:', error);
+            })
+            .finally(() => {
+                window.location.href = '/';
+            });
+        });
+
+        // Warn before leaving via the top nav (New Annotation, Review
+        // Sessions, Upload for Review, or the brand link - all of which
+        // navigate away and abandon the in-memory session) while mid-
+        // annotation with incomplete objects. The two nav *buttons* (Start
+        // Offline Job, Download Object Database) don't navigate away, so
+        // they're untouched - selecting only elements with an href excludes
+        // them automatically.
+        document.querySelectorAll('.navbar-brand, .nav-link[href]').forEach(link => {
+            link.addEventListener('click', function(event) {
+                const midAnnotation = sessionId && (currentStep === 3 || currentStep === 4);
+                if (!midAnnotation) return;
+
+                if (getIncompleteObjects().length === 0) return;
+
+                event.preventDefault();
+                if (confirm("You haven't finished annotating all objects yet. If you leave now you won't be able to come back to this session. Leave anyway?")) {
+                    window.location.href = link.href;
+                }
+            });
+        });
 
         // Complete process button
         document.getElementById('finishProcess').addEventListener('click', function() {
@@ -1853,42 +2216,41 @@
                     if (data.error) {
                         throw new Error(data.error);
                     }
-                    debugger;
                     // Load video data and frame counts
                     videoData.video1.frameCount = data.video1_frame_count;
                     videoData.video1.fps = data.video1_fps;
                     videoData.video2.frameCount = data.video2_frame_count;
                     videoData.video2.fps = data.video2_fps;
-                    
+
                     // Set up object config from existing data
                     objectConfigs = data.objects.map(obj => ({
                         name: obj.label,
-                        number: obj.number, 
+                        number: obj.number,
                         deformability: obj.deformability,
                         size: obj.size,
                         inVideo1: obj.in_video1,
                         inVideo2: obj.in_video2,
-                        originalIndex: obj.original_index || obj.original_obj_idx,
-                        // Add view tracking for reannotation
-                        viewsInVideo1: obj.views_in_video1 || 1,
-                        viewsInVideo2: obj.views_in_video2 || 1,
-                        currentViewVideo1: obj.current_view_video1 || 0,
-                        currentViewVideo2: obj.current_view_video2 || 0,
-                        completedViewsVideo1: new Set(),
-                        completedViewsVideo2: new Set()
+                        original_obj_idx: obj.original_index !== undefined ? obj.original_index : obj.original_obj_idx,
+                        // New annotations made during this reannotation pass
+                        // start fresh and replace the object's previously
+                        // saved frames in inference_data.pkl server-side.
+                        viewsVideo1: [],
+                        viewsVideo2: [],
+                        nextViewIdxVideo1: 0,
+                        nextViewIdxVideo2: 0,
+                        doneVideo1: false,
+                        doneVideo2: false
                     }));
-                    
-                    
-                    
+
                     videoData.video1.objectsToAnnotate = objectConfigs
                         .filter(obj => obj.inVideo1)
-                        .map(obj => ({ ...obj }));
-                    
+                        .map(cfg => Object.assign(cfg, { originalIndex: cfg.original_obj_idx }));
+
                     videoData.video2.objectsToAnnotate = objectConfigs
                         .filter(obj => obj.inVideo2)
-                        .map(obj => ({ ...obj }));
+                        .map(cfg => Object.assign(cfg, { originalIndex: cfg.original_obj_idx }));
 
-                    
+
                     // Initialize current video to video 1 if it has objects to annotate
                     if (videoData.video1.objectsToAnnotate.length > 0) {
                         currentVideoIndex = 1;
@@ -2036,6 +2398,11 @@
                         if (data.current_object) {
                             offlineJobStatus.textContent = `Propagating: ${data.current_object} `;
                         }
+                    } else if (data.error) {
+                        // Job finished but failed
+                        resetJobState();
+                        offlineJobStatus.textContent = 'Error: ' + data.error;
+                        offlineJobStatus.className = 'alert alert-danger';
                     } else {
                         // Job is complete
                         resetJobState();

@@ -1,0 +1,7 @@
+results/
+uploads/
+objects.csv
+
+__pycache__/
+CLAUDE.md
+.codegraph/
